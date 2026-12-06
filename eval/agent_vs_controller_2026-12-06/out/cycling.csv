@@ -1,0 +1,11 @@
+tent,regime,minutes,p2_exhaust_changes_per_day,p5_canopy_changes_per_day,p3_heater_speed_changes_per_day,fan_speed_changes_per_day,mist_level_changes_per_day
+4x4,AGENT,8244,15.3,1.7,30.2,,
+4x4,CTRL_ONLY,25213,281.6,0.1,174.5,,
+4x4,CTRL_P2_AUTO,2517,19.1,0.6,3.0,,
+4x4,STALE_HOLD,46,,,,,
+4x4,TRANSITION,191,,,,,
+2x2,AGENT,8923,,,,18.5,57.5
+2x2,CTRL_EARLY_HUMID,12333,,,,343.2,
+2x2,CTRL_ONLY,29824,,,,224.7,
+2x2,STALE_HOLD,621,,,,,
+2x2,TRANSITION,1163,,,,,

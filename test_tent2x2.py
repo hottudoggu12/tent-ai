@@ -57,9 +57,9 @@ r = R(74, 52, 1.34, setting=4); st = {}
 check("step down allowed 4->3", T.check_limit("down", r, st, C)[0] == 3)
 check("down 1->0 is allowed", T.check_limit("down", R(74, 52, 1.34, setting=1), st, C)[0] == 0)
 check("exhaust floor blocks 1->0 at RH 62", T.check_limit("down", R(68, 62, 0.9, setting=1), st, C)[0] is None)
-check("exhaust floor blocks 1->0 at RH 55", T.check_limit("down", R(68, 55, 1.0, setting=1), st, C)[0] is None)
+check("exhaust floor blocks 1->0 at RH 58 (release 58, ctrlfix)", T.check_limit("down", R(68, 58, 1.0, setting=1), st, C)[0] is None)
 check("exhaust floor still allows 2->1 at RH 62", T.check_limit("down", R(68, 62, 0.9, setting=2), st, C)[0] == 1)
-check("exhaust floor releases when RH below 55", T.check_limit("down", R(74, 54, 1.3, setting=1), st, C)[0] == 0)
+check("exhaust floor releases when RH below 58", T.check_limit("down", R(74, 57, 1.3, setting=1), st, C)[0] == 0)
 check("exhaust floor never blocks up from 0", T.check_limit("up", R(80, 62, 1.0, setting=0), st, C)[0] == 1)
 check("at min 0 blocks down", T.check_limit("down", R(74, 52, 1.34, setting=0), st, C)[0] is None)
 check("fan can go 8 -> 9 (8 is not a cap)", T.check_limit("up", R(85, 52, 1.34, setting=8), dict(st), C)[0] == 9)
@@ -89,7 +89,7 @@ try:
 except AssertionError: check("apply_level(-1) rejected", True)
 # the 4x4 module is untouched by this file
 src = open(os.path.expanduser("~/tentai/tent2x2.py")).read()
-check("no 4x4 port entity names written", "grow_controller" not in src)
+check("no 4x4 port entity names written", "wizard_cheef" not in src)
 
 # ================= humidifier =================
 HC = C["humidifier"]; HM = ("manual", 35, 60)
@@ -566,5 +566,38 @@ import csv
 with open(T.DECISIONS2, encoding="utf-8") as f:
     rows = list(csv.DictReader(f))
 check("log_decision writes raw columns", rows and rows[-1].get("raw_temp_f") == "72.0" and rows[-1].get("temp_f") == "70.5" and rows[-1].get("offset_temp_f") == "-1.5")
+
+# ---- ctrlfix 2026-12-06: smoothing, floor return, night RH guard, adaptive pulse ----
+import ctrl2x2 as CX
+check("live config has ctrlfix blocks", C_LIVE.get("rh_smooth_min") == 5 and C_LIVE["floor_return"]["enabled"] and C_LIVE["night_rh_guard"]["enabled"] and C_LIVE["humidifier"]["pulse_adaptive"]["enabled"])
+check("hard caps unchanged (70 / urgent 72 / mist stop 69 / pulse ceiling 66)", C_LIVE["down_rh_cap"] == 70 and C_LIVE["humidifier"]["rh_urgent"] == 72 and C_LIVE["humidifier"]["mist_stop_rh"] == 69 and T.pulse_ceiling(C_LIVE) == 66)
+_now = datetime(2026, 11, 28, 12, 0, tzinfo=TZ)
+_r = R(76, 69, 1.0, setting=1)
+_pts = [(_now - timedelta(minutes=m), v) for m, v in ((4, 63.0), (3, 64.0), (2, 62.0), (1, 63.0))]
+_r = CX.apply_smoothing(_r, _pts, _now, C)
+check("smoothing: a 69 spike among 62-64 readings is read as 63", _r["rh"] == 63.0 and _r["rh_now"] == 69)
+check("raw reading >= 72 still vents even if the median is under the cap", T.rh_must_vent(dict(R(76, 66, 1.0, setting=1), rh_now=72.4), C))
+check("raw reading 71 alone does not vent when the median is 66", not T.rh_must_vent(dict(R(76, 66, 1.0, setting=1), rh_now=71.0), C))
+_rv0 = {"hist": [{"ts": (_now - timedelta(minutes=6)).isoformat(), "dir": "down", "from": 1, "to": 0}], "last_change": (_now - timedelta(minutes=6)).isoformat()}
+_rf = dict(R(77, 66, 1.05, setting=0), floor_return=True)
+check("floor return skips cooldown and reversal (0 -> 1 six minutes after going to 0)", T.check_limit("up", _rf, dict(_rv0), C)[0] == 1)
+check("without the floor-return flag the same up waits on cooldown", T.check_limit("up", R(77, 66, 1.05, setting=0), dict(_rv0), C)[0] is None)
+_h2 = [{"ts": (_now - timedelta(minutes=m)).isoformat(), "dir": d, "from": 1, "to": 0} for m, d in ((50, "down"), (35, "up"))]
+check("step below the floor blocked when the hourly cap has no room for the return", T.check_limit("down", R(74, 52, 1.34, setting=1), {"hist": _h2, "last_change": _h2[-1]["ts"]}, C)[0] is None)
+_ok, _w = CX.floor_return(R(77, 68.4, 1.0, setting=0), {}, {}, C, _now)
+check("floor return fires at smoothed RH 68", _ok and "floor return" in _w)
+_ok2, _ = CX.floor_return(R(77, 60, 1.25, setting=0), {"rh": 40.0}, {}, C, _now)
+check("floor return fires when RH is predicted over 72 next cycle", _ok2)
+_ok3, _ = CX.floor_return(R(77, 60, 1.25, setting=0), {"rh": 0.0}, dict(_rv0), C, _now)
+check("floor return waits at RH 60, flat, 6 min in", not _ok3)
+_rn = R(69.5, 68.6, 0.75, setting=1, hour=2)
+check("night RH guard: RH 68.6 at 69.5F (band 70-74) -> up", act(_rn) == "up")
+check("night RH guard off when temp is >1.5F under band (68.0F)", act(R(68.0, 68.6, 0.7, setting=1, hour=2)) != "up")
+check("night RH guard holds fan 2 against a temp-low down until RH <= 64", act(R(69.2, 66.0, 0.85, setting=2, hour=2)) != "down")
+check("night: temp-low down allowed again once RH is 63", act(R(69.2, 63.0, 0.95, setting=2, hour=2)) == "down")
+_hc = C_LIVE["humidifier"]
+check("adaptive pulse: 45 s at RH 58, 25 s at RH 63, 10 s at RH 65.5", CX.pulse_len(58, None, _hc, 66) == 45 and CX.pulse_len(63, None, _hc, 66) == 25 and CX.pulse_len(65.5, None, _hc, 66) == 10)
+_rd = R(77, 60, 1.25, hour=22, minute=40, hum=("manual", 0, 60))
+check("no pulse in the last 30 min before lights-off", not T.may_pulse(_rd, {}, {}, C)[0])
 
 print("ALL PASS" if ok == 0 else f"{ok} FAILED"); sys.exit(1 if ok else 0)

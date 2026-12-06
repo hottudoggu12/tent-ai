@@ -153,14 +153,14 @@ check("RH over cap up is not blocked by the temp floor", nv == 1, (nv, note))
 
 # Later flower stays stricter: 62% is over the late-flower cap, and no_dehum must not loosen it
 L.apply_stage("flower_5_7")
-check("late flower cap stays strict", L.DOWN_RH_CAP <= 55.0, L.DOWN_RH_CAP)
+check("late flower cap stays strict", L.DOWN_RH_CAP == L.stages.down_rh_cap(56) == 59.0, L.DOWN_RH_CAP)
 rlate = fake(74.0, 62.0, 1.0, "day", p2=0)
 check("late flower RH 62 is over cap", L.rh_must_vent(rlate), L.DOWN_RH_CAP)
 plan, _ = L.decide(rlate, {}, {})
 check("late flower RH 62 still vents from 0", plan[2][0] == "up" and "over cap" in plan[2][1], plan[2])
 # no_dehum helper itself leaves late flower alone
 cl = L.stages.apply_no_dehum(L.stages.climate_for("4x4", "flower_5_7"), True)
-check("no_dehum does not raise late-flower RH cap", cl["rh"] == (45, 50) and cl["rh_cap"] == L.stages.down_rh_cap(50) and not cl["no_dehum"], cl)
+check("no_dehum does not raise late-flower RH cap", cl["rh"] == (52, 56) and cl["rh_cap"] == L.stages.down_rh_cap(56) and not cl["no_dehum"], cl)
 L.apply_stage("flower_1_4")
 
 # hot watchdog 0 -> 8 on exhaust

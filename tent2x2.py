@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.expanduser("~/tentai"))
 import loop as L
 import stages
+import ctrl2x2 as CX
 
 DIR = L.DIR
 CFG_FILE = os.path.join(DIR, "tent2x2_config.json")
@@ -362,7 +363,12 @@ def status_line(r, c):
 
 
 def rh_must_vent(r, c):
-    return r.get("rh") is not None and r["rh"] > down_rh_cap_for(r, c)
+    """RH over the hard cap. r['rh'] is the smoothed RH (ctrlfix 2026-12-06); a single raw reading at/above
+    rh_vent_raw (default 72, the urgent level) also counts so a real spike is never ignored."""
+    if r.get("rh") is not None and r["rh"] > down_rh_cap_for(r, c):
+        return True
+    now_rh = r.get("rh_now")
+    return now_rh is not None and now_rh >= float(c.get("rh_vent_raw", 72))
 
 
 def safe_idle_level(c):
@@ -407,11 +413,13 @@ def why_up(r, c):
     if s.get("rh") == "high": reasons.append("RH high")
     if s.get("vpd") == "low": reasons.append("VPD low")
     if rh_must_vent(r, c): reasons.append("RH over cap")
+    guard = bool(r.get("night_rh_guard"))
+    if guard: reasons.append("night RH guard")
     if not reasons: blocks.append("no high-temp/high-RH/low-VPD signal")
-    if s.get("temp") != "high" and not rh_must_vent(r, c):  # a hot tent is cooled even when RH is low or VPD is high (heat is the bigger risk)
+    if s.get("temp") != "high" and not rh_must_vent(r, c) and not guard:  # a hot tent is cooled even when RH is low or VPD is high (heat is the bigger risk)
         if s.get("rh") == "low": blocks.append("RH is below target low")
         if s.get("vpd") == "high": blocks.append("VPD is above target high")
-    if t is not None and t < r["tgt"][0] + c["up_floor_margin"] and not rh_must_vent(r, c):
+    if t is not None and t < r["tgt"][0] + c["up_floor_margin"] and not rh_must_vent(r, c) and not guard:
         blocks.append(f"temp {t:.1f}F is under floor+{c['up_floor_margin']}F")
     if t is None: blocks.append("no temp")
     return (True, "up: " + ", ".join(reasons)) if reasons and not blocks else (False, "up blocked: " + (", ".join(blocks) or "not indicated"))
@@ -427,6 +435,7 @@ def why_down(r, c):
     if t is not None and t > r["tgt"][1]: blocks.append(f"temp {t:.1f}F is above band high {r['tgt'][1]:g}")
     cap = down_rh_cap_for(r, c)
     if rh is not None and rh > cap: blocks.append(f"RH {rh:.0f} is above {cap:g}")
+    if CX.night_rh_guard_blocks_down(r, c, cap): blocks.append(f"night RH guard: RH {rh:.1f} not yet clearly below cap {cap:g}")
     if t is None: blocks.append("no temp")
     return (True, "down: " + ", ".join(reasons)) if reasons and not blocks else (False, "down blocked: " + (", ".join(blocks) or "not indicated"))
 
@@ -500,6 +509,11 @@ def decide(r, tr, c):
     elif ups and dns: why = f"conflict ({', '.join(ups)} vs {', '.join(dns)}), holding"
     if rh_must_vent(r, c):
         action, why = "up", f"RH {r['rh']:.0f} is over cap {down_rh_cap_for(r, c):g}, venting"
+    else:
+        g_ok, g_why = CX.night_rh_guard_up(r, c, down_rh_cap_for(r, c))
+        if g_ok and action != "up":
+            r["night_rh_guard"] = True
+            action, why = "up", g_why
     if action != "hold":
         ok, w2 = (why_up if action == "up" else why_down)(r, c)
         if not ok: action, why = "hold", "overridden: " + w2
@@ -521,7 +535,7 @@ def check_limit(a, r, st, c):
     last = st.get("last_change")
     # RH over the hard cap: a venting step up skips the cooldown and reversal timers (rate limits, not
     # safety caps). Bounds, pause, controller mode, flip quiet and the hourly cap still apply.
-    rh_vent = a == "up" and rh_must_vent(r, c)
+    rh_vent = a == "up" and (rh_must_vent(r, c) or bool(r.get("floor_return")))
     if last and not rh_vent and now - datetime.fromisoformat(last) < timedelta(minutes=c["cooldown_min"]):
         return None, f"blocked: min interval {c['cooldown_min']}m since last change"
     if len(hist) >= c["max_changes_per_hour"]: return None, f"blocked: hourly cap {c['max_changes_per_hour']}"
@@ -535,6 +549,8 @@ def check_limit(a, r, st, c):
     fl = c.get("exhaust_floor", 0); rel = c.get("exhaust_floor_rh_release", 55)
     if a == "down" and nv < fl and (r.get("rh") is None or r["rh"] >= rel):
         return None, f"down blocked: exhaust floor {fl:g} (RH {r.get('rh')} not below {rel})"
+    if a == "down" and nv < fl and not CX.floor_entry_budget_ok(hist, c):
+        return None, f"down blocked: no hourly room left for the floor return ({len(hist)} changes in the last hour)"
     return nv, ""
 
 
@@ -1015,6 +1031,9 @@ def may_pulse(r, tr, st, c):
         return False, "no pulse: RH unavailable"
     if not r.get("lights_on", True):
         return False, "no pulse: lights off"
+    pd_b, pd_why = CX.pre_dark_block(r, h_cfg(c))
+    if pd_b:
+        return False, pd_why
     ceil = pulse_ceiling(c)
     near = float(h_cfg(c).get("pulse_near_stop_margin", 5))
     if rh >= ceil:
@@ -1127,6 +1146,8 @@ def hum_failsafe(st, r, now, can_apply, c):
     RH > 75 also sends an urgent push. Returns True if it acted."""
     hc, rh, h = h_cfg(c), r["rh"], r["h"]
     if rh is None: return False
+    if r.get("rh_now") is not None:
+        rh = max(rh, r["rh_now"])  # safety check uses the worse of smoothed and single reading
     thr = hc["off_rh_day"] if r["period"] == "day" else hc["off_rh_night"]
     if rh >= thr and hum_misting(h):
         live(f"WATCHDOG  RH {rh:.0f}% is at/above {thr}% ({r['period']}): humidifier must be off")
@@ -1181,7 +1202,7 @@ def coordinate_fan(a, why, r, c, st):
     far_low = rh is not None and rh < float(c.get("exhaust_floor_rh_release", 55))
     if a == "down" and "temp low" not in why and can_pulse and not far_low:
         return "hold", f"humidity first: humidifier (mist {lvl:g}) may pulse before exhaust is cut for RH/VPD"
-    if a == "up" and "temp high" not in why and "over cap" not in why and h_ok and lvl > 0:
+    if a == "up" and "temp high" not in why and "over cap" not in why and "floor return" not in why and "night RH guard" not in why and h_ok and lvl > 0:
         return "hold", f"humidity first: humidifier (mist {lvl:g}) steps down before exhaust is raised for RH"
     return a, why
 
@@ -1279,10 +1300,19 @@ def main():
         lift_idle_if_off(st, r, now, can_apply, c, "AI paused: do not leave the fan at 0")
     if st.get("paused_until_h") and now < datetime.fromisoformat(st["paused_until_h"]):
         live(f"PAUSED  2x2 humidifier AI paused until {st['paused_until_h'][11:16]}; no mist changes")
+    series = {}
     try:
-        tr = {k: L.slope15(v, now) for k, v in fetch_series(now).items()}
+        series = fetch_series(now)
+        tr = {k: L.slope15(v, now) for k, v in series.items()}
     except Exception as e:
         tr = {}; live(f"TREND NOTE  trend fetch failed {type(e).__name__}")
+    try:
+        r = CX.apply_smoothing(r, series.get("rh"), now, c)
+        if r.get("rh_now") is not None:
+            live(f"SMOOTH  RH {r['rh_now']:.1f} now -> {r['rh']:.1f} ({c.get('rh_smooth_min')}m median), VPD {r['vpd']:.2f}, status {r['status']}")
+    except Exception as e:
+        live(f"SMOOTH  failed ({type(e).__name__}); using single reading")
+    r["rh_series"] = series.get("rh") or []
     f = lambda k, u: "n/a" if tr.get(k) is None else f"{tr[k]:+.2f}{u}/15m"
     live(f"TRENDS  T {f('temp','F')}  RH {f('rh','%')}  VPD {f('vpd','')}  |  fan setting {r['setting']}, actual {r['fan']}  |  mist {r['h']['level']}  (humidifier's own RH {r['h']['own_rh']} ignored)")
     diag = diagnose(r); live(f"DIAGNOSIS  {diag}")
@@ -1306,6 +1336,10 @@ def main():
     a, why, notes = decide(r, tr, c)
     for n_ in notes: live(f"TREND NOTE  {n_}")
     a, why = coordinate_fan(a, why, r, c, st)
+    fr_ok, fr_why = CX.floor_return(r, tr, st, c, now)
+    if fr_ok:
+        a, why = "up", fr_why
+        r["floor_return"] = True
     live(f"RULE  fan={a}  {why}")
     try:
         import response_model as RM
@@ -1342,6 +1376,22 @@ def main():
     elif wd:
         lim = "watchdog acted"
     # ---- humidifier decision (one actuator per cycle: a fan change goes first) ----
+    try:
+        gnote = CX.gain_observe(st, r, now, hc)
+        if gnote:
+            live(f"PULSE  {gnote}")
+        if CX.hum_noresp_alert_due(st, now, hc) and not DRYRUN:
+            n_ = int(st.get("hum_noresp_run", 0))
+            msg = (f"2x2 humidifier: the last {n_} mist pulses did not raise tent RH (learned gain {st.get('hum_gain')}%/s). "
+                   "Please check the water tank and that it actually mists on level 1.")
+            try:
+                L.notify("Tent 2x2 humidifier check", msg, {"tag": "tent2x2_hum_noresp"})
+                st["hum_noresp_push"] = now.isoformat(); live(f"PUSH alert: {msg}")
+            except Exception:
+                live("humidifier no-response push failed")
+    except Exception as e:
+        live(f"PULSE  gain tracking failed ({type(e).__name__})")
+    pulse_plan = CX.pulse_len(r.get("rh"), st.get("hum_gain"), hc, pulse_ceiling(c))
     ha_, hwhy, hnotes = h_decide(r, tr, c)
     for n_ in hnotes: live(f"TREND NOTE  {n_}")
     live(f"RULE  mist={ha_}  {hwhy}")
@@ -1409,6 +1459,10 @@ def main():
     # Never override a flip-quiet / cooldown / pause / empty-water block: check limits as if starting from 0
     # (being already at the 35 cap must not skip those blocks or start a pulse during quiet).
     note_pulse_sensor_update(r, st)
+    # ctrlfix 2026-12-06: count real RH sensor updates since the pulse (HA history), not one per 5-min cycle.
+    seen_hist = CX.updates_since(r.get("rh_series"), st.get("last_pulse_ts"))
+    if st.get("last_pulse_ts") and seen_hist > int(st.get("pulse_updates_seen", 0)):
+        st["pulse_updates_seen"] = seen_hist
     if ha_ == "up":
         okp, pwhy = may_pulse(r, tr, st, c)
         if not okp:
@@ -1435,7 +1489,7 @@ def main():
             ok = False
             try:
                 if ha_ == "up" and hv == 35:
-                    ok, secs = apply_mist_pulse(c)
+                    ok, secs = apply_mist_pulse(c, seconds=pulse_plan)
                     pulse_s = secs if ok or secs else 0
                     hv_final = 0
                 else:
@@ -1454,6 +1508,7 @@ def main():
                 st["last_auto_h"] = {"id": pid, "from": frm, "to": hv_final, "ts": now.isoformat(), "pulse_s": pulse_s}; st["fail_count_h"] = 0
                 if ha_ == "up":
                     mark_pulse_started(st, r, now=datetime.now(L.TZ))
+                    CX.gain_pending_set(st, r, datetime.now(L.TZ), pulse_s)
                 applied, by, happ = "yes", "auto", "yes"
                 if ha_ == "up":
                     live(f"ACTION  APPLIED mist pulse 35 for {pulse_s}s then 0  ({hwhy})")
@@ -1472,8 +1527,8 @@ def main():
                     st["paused_until_h"] = (now + timedelta(hours=1)).isoformat(); live("PAUSED  2x2 humidifier AI paused 1h after repeated failed writes")
         elif DRYRUN:
             if ha_ == "up":
-                live(f"DRYRUN  would pulse mist 35 for {pulse_seconds(c)}s then 0")
-                pulse_s = pulse_seconds(c)
+                live(f"DRYRUN  would pulse mist 35 for {pulse_plan}s then 0")
+                pulse_s = pulse_plan
             else:
                 live(f"DRYRUN  would apply mist {ha_} {frm:g} -> {hv:g}")
         else:
@@ -1496,6 +1551,71 @@ def main():
                  vpd=r["vpd"], fan_actual=r["fan"], fan_setting=r["setting"], ctl_mode=r["ctl_mode"], action=a, reason=reason + " | " + diag,
                  limit_notes=lim or "; ".join(notes) or hlim, applied=applied, approved_by=by, hum_level=r["h"]["level"], hum_mode=r["h"]["mode"],
                  hum_action=ha_, hum_note=hlim or hwhy, pulse_s=pulse_s, reading=r)
+    try:
+        floor_watch(st, r, c, now, can_apply and not paused)
+    except Exception as e:
+        live(f"WATCH  failed ({type(e).__name__})")
+
+
+def floor_watch(st, r, c, start, can_apply):
+    """ctrlfix 2026-12-06: while the fan sits below exhaust_floor (0), keep this cycle alive for up to
+    floor_return.watch_min minutes (never past watch_cycle_budget_min after the cycle start) and step back to the
+    floor the moment the 3-reading RH median reaches watch_rh. At fan 0 RH climbs ~1 point/min, so the 5-min timer
+    alone overshoots the 70 cap. Only the timing of the one return write changes; no extra writes."""
+    W, thr, poll, budget = CX.watch_cfg(c)
+    fr = CX._fr_cfg(c)
+    floor = float(c.get("exhaust_floor", 0) or 0)
+    if not fr.get("enabled") or W <= 0 or DRYRUN or not can_apply:
+        return False
+    try:
+        cur = L.num((L.ha_get("/api/states/" + E["set"]) or {}).get("state"))
+        mode = (L.ha_get("/api/states/" + E["mode"]) or {}).get("state")
+    except Exception:
+        return False
+    if cur is None or cur >= floor or mode != "on":
+        return False
+    if st.get("paused_until") and datetime.now(L.TZ) < datetime.fromisoformat(st["paused_until"]):
+        return False
+    off = float(((c.get("sensor_offsets") or {}).get("tent_rh")) or 0)
+    end = min(datetime.now(L.TZ) + timedelta(minutes=W), start + timedelta(minutes=budget))
+    vals = [r.get("rh_now")]
+    live(f"WATCH  fan {cur:g} below floor {floor:g}: watching RH until {end:%H:%M:%S} (return at 3-reading median >= {thr:g})")
+    while datetime.now(L.TZ) + timedelta(seconds=poll) <= end:
+        time.sleep(poll)
+        try:
+            v = L.num((L.ha_get("/api/states/" + E["rh"]) or {}).get("state"))
+        except Exception:
+            v = None
+        if v is not None:
+            vals.append(v + off)
+        ok, why = CX.watch_should_return(vals, c)
+        if not ok:
+            continue
+        now2 = datetime.now(L.TZ)
+        hist = [h for h in st.get("hist", []) if now2 - datetime.fromisoformat(h["ts"]) < timedelta(hours=1)]
+        if len(hist) >= c["max_changes_per_hour"]:
+            live(f"WATCH  {why} but hourly cap {c['max_changes_per_hour']} reached; next cycle decides")
+            return False
+        ok_w = False
+        try:
+            ok_w = bool(apply_level(int(floor), c)) and verify_level(int(floor))
+        except Exception as e:
+            live(f"ERROR  watch fan write failed: {type(e).__name__}: {e}")
+        if ok_w:
+            record_change(st, "up", cur, int(floor), now2, "auto")
+            st["fail_count"] = 0
+            live(f"ACTION  APPLIED fan up {cur:g} -> {int(floor)}  ({why})")
+            save_state(st)
+            log_decision(ts_local=now2.isoformat(timespec="seconds"), mode=MODE, period=r["period"], temp_f=r.get("t"), rh=vals[-1],
+                         vpd=None, fan_actual=cur, fan_setting=cur, ctl_mode=mode, action="up", reason=why,
+                         limit_notes="floor watch", applied="yes", approved_by="auto", reading=r)
+            return True
+        st["fail_count"] = st.get("fail_count", 0) + 1
+        live(f"VERIFY  MISMATCH watch fan write to {int(floor)} not confirmed (failure {st['fail_count']})")
+        save_state(st)
+        return False
+    live("WATCH  ended without a return (RH stayed under the watch threshold)")
+    return False
 
 
 # ---- phone action helpers (called by listener.py) ----

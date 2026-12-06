@@ -133,7 +133,7 @@ check("loop never references port 4 mode/enable writes", "number/set_value" in s
 # ---- late flower: range follows stage
 L.apply_stage("flower_5_7")
 note, _ = run(reading(trigger=58, rh=47, vpd=1.4, t=75, day=True))
-check("late flower recenters trigger into 45-50", len(posts) == 1 and posts[0][1]["value"] == 50, (posts, note))
+check("late flower recenters trigger into 51-56", len(posts) == 1 and posts[0][1]["value"] == 56, (posts, note))
 L.apply_stage("flower_1_4")
 
 # ---- data path: sampler + full table carry trigger and AI decisions

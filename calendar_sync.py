@@ -89,8 +89,8 @@ def build():
         n = p["flower_stage_days"]
         note = p.get("flip_note", "")
         allday("4x4-flip", "4x4 FLIP to 12/12 (flower day 1)", flip, desc=note + "\nStage: flower weeks 1-4.", tent="4x4")
-        allday("4x4-wk5", "4x4 stage change: flower weeks 5-7 (tighten RH to 45-50)", flip + dt.timedelta(days=n["flower_5_7"] - 1),
-               desc="Tent AI stage flower_5_7. Dense buds: stricter humidity because of bud rot. Approve the stage change in the AI.", tent="4x4")
+        allday("4x4-wk5", "4x4 stage change: flower weeks 5-7 (52-56% RH, VPD 1.3-1.4)", flip + dt.timedelta(days=n["flower_5_7"] - 1),
+               desc="Tent AI stage flower_5_7: RH 52-56%, VPD 1.3-1.4, nights 66-70F (Owner, 2026-12-05; replaces 45-50% / 1.3-1.5). Lights are not dimmed. Dense buds still want a drier cap than early flower because of bud rot. Approve the stage change in the AI; it does not switch automatically.", tent="4x4")
         allday("4x4-trich", "4x4 start trichome checks", flip + dt.timedelta(days=p["trichome_check_day"] - 1),
                desc="Loupe the trichomes every 2 to 3 days. Cloudy with some amber means close to harvest.", tent="4x4")
         allday("4x4-ripen", "4x4 stage change: ripen / fade", flip + dt.timedelta(days=n["ripen"] - 1),

@@ -16,14 +16,14 @@ The 4x4 is in early flower (`flower_1_4`) with the dehumidifier (port 4) out for
 | veg | 76–80 | 70–74 | 55–65 | 0.8–1.2 | 68 | 18/6 (or 18–24) |
 | transition | 76–80 | 70–72 | 50–60 | 1.0–1.3 | 65 with no_dehum (else 63) | Flip toward 12/12 |
 | flower_1_4 | 76–80 | 70–72 | 45–55 | 1.1–1.7 | **65** | 12/12 |
-| flower_5_7 | 74–78 | 66–70 | 45–50 | 1.3–1.7 | 53 (high + 3, not loosened) | 12/12 |
+| flower_5_7 | 74–78 | 66–70 | 52–56 | 1.3–1.4 | 59 (high + 3, not loosened) | 12/12 |
 | ripen | 72–76 | 64–68 | 45–50 | 1.3–1.5 | 53 | 12/12 |
 | flush | 72–76 | 64–68 | 45–50 | 1.2–1.4 | 53 | 12/12 or dark (optional) |
 | 2x2 veg (permanent) | 75–80 | 70–74 | 62–70 | 0.9–1.1 | 70 (config; mist stop 69, pulse ceiling 66) | 05:00–23:00 (18/6) |
 
 Temperatures on the 4x4 `flower_1_4` row are the live tent bands, kept on purpose (see disagreements).
 
-On 2026-12-04 the live VPD high was widened from 1.6 to 1.7 on `flower_1_4` and from 1.5 to 1.7 on `flower_5_7` (Owner approved the Dec 3 offer). RH on the `flower_1_4` row here is the live 45–55 band (aim 50), not the older 50–60 table value. `ripen` and `flush` VPD bands are unchanged.
+On 2026-12-04 the live VPD high was widened from 1.6 to 1.7 on `flower_1_4` and from 1.5 to 1.7 on `flower_5_7` (Owner approved the Dec 3 offer). On 2026-12-05 Owner chose late-flower (`flower_5_7`) targets of 52–56% RH and VPD 1.3–1.4, lights not dimmed, replacing the old 45–50% / 1.3–1.5 plan; that is live in `stages.py` as of 2026-12-06 but the stage itself is not switched until he approves it (planned Dec 8). This is still under the 2026-12-04 flower VPD ceiling of 1.5. Night temperature stays 66–70F. RH on the `flower_1_4` row here is a stale 45–55 note; the live early-flower band is 55–65 / VPD 1.1–1.3 (2026-12-04 20:50). `ripen` and `flush` bands are unchanged.
 
 On 2026-12-04 the 2x2 mist stop was raised from 65 to 69 and the pulse ceiling (up_rh_ceiling) from 61 to 66, still under the unchanged 70% hard cap, so the humidifier can keep pulsing toward VPD 1.0 at typical day temps. The VPD band was already 0.9–1.1 and the RH band already 62–70 (retuned 2026-12-02).
 
@@ -67,8 +67,8 @@ The 4x4 already runs a 12-hour photoperiod (17:00–05:00). That matches the boo
 
 ## How this applies to Owner's 4x4 right now
 
-Early-flower RH around 60–62% is at the top of the book's 50–60% moderate grow-room range and of common early-flower practice. It is not ideal forever, and it will be harder to hold both temperature and RH without the dehumidifier, but it is not a mold emergency in weeks 1–4 the way the same RH would be in late flower. The previous cap of 58 was treating 61% as an emergency vent, which would have pushed exhaust up and dropped temperature for little gain. The emergency cap is now 65%. RH just above 60% can still earn a normal +1 exhaust step after the 20-minute settle, but only if the temperature floor allows it. Over-cap venting from a fan at 0 is unchanged once RH is truly high (over 65% now, or over 53% in late flower). When the dehumidifier is back, set `"no_dehum": false` in `tentai_config.json` if you want to revisit a tighter early-flower band (for example 50–55).
+Early-flower RH around 60–62% is at the top of the book's 50–60% moderate grow-room range and of common early-flower practice. It is not ideal forever, and it will be harder to hold both temperature and RH without the dehumidifier, but it is not a mold emergency in weeks 1–4 the way the same RH would be in late flower. The previous cap of 58 was treating 61% as an emergency vent, which would have pushed exhaust up and dropped temperature for little gain. The emergency cap is now 65%. RH just above 60% can still earn a normal +1 exhaust step after the 20-minute settle, but only if the temperature floor allows it. Over-cap venting from a fan at 0 is unchanged once RH is truly high (over 65% now, or over 59% in late flower). When the dehumidifier is back, set `"no_dehum": false` in `tentai_config.json` if you want to revisit a tighter early-flower band (for example 50–55).
 
 ## Dehumidifier trigger (added 2026-12-04)
 
-With `no_dehum` false the loop steers only the port 4 controller humidity-high trigger, between (stage RH high - 5) and the stage RH high, clamped 45-62 (flower_1_4: 50-55, flower_5_7: 45-50). It never changes port 4 mode or the enable switch. Kill switch: `"dehum_ai": false` in `tentai_config.json`. Decisions: `decisions_dehum.csv`. See DEVLOG 2026-12-04 14:08.
+With `no_dehum` false the loop steers only the port 4 controller humidity-high trigger, between (stage RH high - 5) and the stage RH high, clamped 45-62 (flower_5_7 at RH 52-56: trigger 51-56). Live flower_1_4 RH high is 65, so the trigger clamps to 60-62. It never changes port 4 mode or the enable switch. Kill switch: `"dehum_ai": false` in `tentai_config.json`. Decisions: `decisions_dehum.csv`. See DEVLOG 2026-12-04 14:08.

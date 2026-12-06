@@ -4,7 +4,7 @@
 The loop may adjust ONLY number.grow_controller_4x4_port_4_humidity_high_trigger.
 It never changes port 4 mode, auto_settings_mode, the trigger enable switch, on_power or anything else,
 so the controller's own Auto trigger keeps running as the failsafe if the grow rig or HA is down.
-Trigger range is derived from the stage RH high: [rh_high - 5, rh_high], clamped to [45, 62].
+Trigger range is derived from the stage RH high: [rh_high - 5, rh_high], clamped to [45, 62] (flower_5_7 at RH 52-56 => trigger 51-56).
 """
 from __future__ import annotations
 

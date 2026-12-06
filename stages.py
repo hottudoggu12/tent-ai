@@ -48,9 +48,9 @@ PROFILES = {
     "flower_5_7": {
         "label": "Flower weeks 5-7",
         "temp_day": (74, 78),
-        "temp_night": (66, 70),
-        "rh": (45, 50),
-        "vpd": (1.3, 1.5),  # 2026-12-04 19:20 Owner: flower VPD cap 1.5 (was 1.7)
+        "temp_night": (66, 70),  # unchanged; Dec 8 heater target should move to ~68F (whole C steps) by hand
+        "rh": (52, 56),  # 2026-12-06: Owner chose 52-56 on Dec 5 (was 45-50)
+        "vpd": (1.3, 1.4),  # 2026-12-06: Owner chose 1.3-1.4 on Dec 5 (was 1.3-1.5). Still under the 2026-12-04 flower VPD ceiling of 1.5 (that ceiling was itself cut from 1.7).
     },
     "ripen": {
         "label": "Ripen / fade",

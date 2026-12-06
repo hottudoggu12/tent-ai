@@ -4,53 +4,70 @@ A home-built controller that reads two grow tents through Home Assistant, decide
 
 It was built by one person, with an AI agent doing most of the coding, verification and device control. The AI layer has been running since Nov 28, 2026; the AC Infinity controller history behind it goes back to March 2026. This repo is a cleaned snapshot of the live system. It is a hobby project: it works on one specific hardware setup and nothing here is a polished product.
 
-> Honest status: the controller is live and has been writing to real devices since Nov 28, 2026. It has **not** yet been shown to beat the stock controllers. The evaluation plan is below and has not been run. The learned model is currently held in shadow mode because it does not beat a no-change baseline.
+> Honest status: the controller is live and has been writing to real devices since Nov 28, 2026. A retrospective comparison against the stock controller (not a controlled A/B test) is in `eval/agent_vs_controller_2026-12-06/`. On lights-on VPD the 4x4 agent looks better in band (46.5% vs 30.6%) but the mean miss is the same, and almost all of the gain is in the last 31 hours. The 2x2 agent is worse than the controller (23.9% vs 49.2%). The interleaved A/B test has not started. The learned model is still in shadow mode because it does not beat a no-change baseline.
 
 ## Results so far
 
-All numbers are from the live system's own logs, snapshot taken Dec 5, 2026 (about 11:25 PM ET). They are a short window, a single grow, and no controlled comparison, so treat them as a status report, not a benchmark.
+Two kinds of numbers are below. The **agent vs controller** comparison uses a read-only analysis of the one-minute history, frozen at Dec 6, 2026, 3:30 AM ET (`eval/agent_vs_controller_2026-12-06/REPORT.md` and `out/summary_table.csv`). The **logging totals** were recounted from the live files on Dec 6, 2026, at about 6:21 PM ET. This is one grow, two tents, and the comparison is not a controlled experiment, so treat it as a status report.
+
+Earlier short-window in-band figures are not used as headlines here. The like-for-like analysis uses the one-minute history and a fixed VPD yardstick (4x4 centre 1.2 kPa, 2x2 centre 1.0 kPa, "in band" = within ±0.15 kPa). On that yardstick the newest 4x4 era is 79.1%, and that is the best 31 hours, not the full run.
 
 ### Data and logging
 
 | Item | Value | Source |
 |---|---|---|
-| 4x4 tent history table | about 357,000 one-minute rows, 86 columns, 2026-03-30 to 2026-12-05 | `history/full/tent_4x4_full.csv` |
-| 2x2 tent history table | about 51,000 one-minute rows, 57 columns, 2026-10-30 to 2026-12-05 | `history/full/tent_2x2_full.csv` |
-| 4x4 AI decisions logged | 2,079 cycles (5 minutes each); 92 resulted in a device write | `decisions.csv` |
-| 2x2 AI decisions logged | 2,001 cycles; 470 resulted in a device write | `decisions2x2.csv` |
-| Dehumidifier-trigger AI decisions | 395 cycles; 11 trigger moves | `decisions_dehum.csv` |
-| Shadow predictions logged | 3,848 (both tents) | `predictions.csv` |
-| Code | about 19,000 lines of Python, of which about 3,100 are unit tests | this repo |
+| 4x4 tent history table | about 359,000 one-minute rows, 2026-03-30 to 2026-12-06 | `history/full/tent_4x4_full.csv` (not in this repo) |
+| 2x2 tent history table | about 53,000 one-minute rows, 2026-10-30 to 2026-12-06 | `history/full/tent_2x2_full.csv` (not in this repo) |
+| 4x4 AI decisions logged | 2,304 cycles (5 minutes each); 108 resulted in a device write | `decisions.csv` |
+| 2x2 AI decisions logged | 2,228 cycles; 527 resulted in a device write | `decisions2x2.csv` |
+| Dehumidifier-trigger AI decisions | 619 cycles; 15 trigger moves | `decisions_dehum.csv` |
+| Shadow predictions logged | 4,296 (both tents) | `predictions.csv` |
+| Code | about 19,000 lines of Python, of which about 3,200 are unit tests | this repo |
 
 Rows before Nov 28 come from the AC Infinity cloud export of the stock controller (before the AI controlled anything). The history files are not in this repo. Each decision row stores the readings, the proposed action, the limits that applied, the reason text and whether it was applied.
 
-### Climate performance, 4x4 flower tent
+### Agent vs controller (lights on, VPD within ±0.15 kPa of the centre)
 
-Target in early flower: VPD about 1.2 kPa, band 1.1 to 1.3 (band was 1.1 to 1.5 until Dec 4, 20:50 ET). Lights on 5 PM to 5 AM ET. Measured from the 5 minute decision log in apply mode.
+Same yardstick for every regime. 2x2 VPD uses the temperature-corrected reading (T − 1.5 F) that the AI steers on. Controller-only windows are the stock Auto period before the AI took over (4x4 from Nov 11, 2x2 from Nov 8, through Nov 28). Agent windows are apply-mode minutes with a live loop.
 
-| Window | Lights | Mean VPD | Share of readings in 1.1 to 1.3 |
-|---|---|---|---|
-| Last 7 days | on | 1.43 | 32% |
-| Last 7 days | off | 1.21 | 37% |
-| Since Dec 4, 9 PM ET (about 26 h) | on | 1.29 | 65% |
-| Since Dec 4, 9 PM ET | off | 1.17 | 87% |
+| Tent | Regime | Lit days | Mean VPD | Mean abs miss (kPa) | In band (±0.15) | Temp in band | RH over cap (min / lit days) |
+|---|---|---|---|---|---|---|---|
+| 4x4 | Controller only | 17.1 | 1.437 | 0.239 | 30.6% | 37.0% | 1 / 17.1 (0.06 min/day) |
+| 4x4 | Agent (all) | 5.8 | 1.421 | 0.246 | 46.5% | 62.1% | 144 / 5.8 (about 25 min/day) |
+| 4x4 | Agent E4 (from Dec 4, 8:47 PM ET) | 1.6 | 1.290 | 0.090 | 79.1% | 85.4% | 0 / 1.6 |
+| 4x4 | Agent E1 (first 2.9 lit days) | 2.9 | 1.521 | 0.361 | 26.5% | 49.9% | 126 / 2.9 |
+| 2x2 | Controller only | 19.3 | 1.099 | 0.160 | 49.2% | 0.7% | 100 / 19.3 (about 5 min/day) |
+| 2x2 | Agent (all) | 5.9 | 1.257 | 0.274 | 23.9% | 73.2% | 217 / 5.9 (about 37 min/day) |
 
-The seven day number is poor because of two bad days (Nov 30 and Dec 1, lights-on mean VPD 1.66 and 1.80) while the tent's dehumidifier was out for warranty and the humidity strategy and targets were being retuned. Daily lights-on share in band from the one-minute history table: Nov 28 66%, Nov 29 16%, Nov 30 4%, Dec 1 13%, Dec 2 36%, Dec 3 45%, Dec 4 54%, Dec 5 (first 3.5 h) 90%. The trend is better, but it is a trend over a few days, not a settled result.
+Sources: `eval/agent_vs_controller_2026-12-06/out/summary_table.csv`. Charts: `docs/agent_vs_controller_inband.png` and `docs/fan_changes_per_day.png`.
 
-### Climate performance, 2x2 veg tent
+What that means, in plain terms:
 
-Target VPD 1.0 kPa, band 0.9 to 1.1. Lights on 5 AM to 11 PM ET.
+- **4x4, lights on:** the agent has a higher in-band share (46.5% vs 30.6%), but the mean absolute miss from 1.2 kPa is essentially the same (0.246 vs 0.239). Almost all of the in-band edge comes from era E4 (79.1% over 1.6 lit days). In the first agent era it was worse than the controller (26.5%, miss 0.361). Lights off, the controller was better (87.1% vs 57.6%; E4 alone was 96.2%).
+- **2x2, lights on:** the agent is worse than the controller on VPD (23.9% vs 49.2%), and that is true in all three of its eras (26.5%, 23.4%, 19.8%). A covariate-standardised comparison gives a gap of about −24 points (95% interval −38 to −13). Lights off is the one clear VPD gain (57.3% vs 38.6%), but it fades to 19.8% in the newest era.
+- **Where the agent is clearly different:** it holds lights-on temperature in the stage band more often (4x4 62.1% vs 37.0%, 2x2 73.2% vs 0.7%) and it changes fans about 20 times less often (below). Night temperature in band is worse (4x4 41.5% vs 69.9%, 2x2 7.7% vs 49.9%), and RH over the cap is more frequent.
+- **Device cycling** (`out/cycling.csv`): 4x4 exhaust speed changes per day 281.6 (controller Auto) vs 15.3 (agent). 2x2 fan 224.7 vs 18.5. The agent is much calmer.
 
-| Window | Lights | Mean VPD | Share of readings in 0.9 to 1.1 |
-|---|---|---|---|
-| Last 7 days | on | 1.25 | 16% |
-| Last 7 days | off | 0.88 | 40% |
+This comparison cannot separate the agent from everything else that changed. Plant stage and size are different (controller days are roughly flower days 1–18, agent days 18–26), the 4x4 targets moved four times in eight days, the dehumidifier was off for about two months and only returned on Dec 4, a manual exhaust change landed at the start of E4, and the controller-only baseline was never tuned to the targets the agent was given. That is why a controlled A/B test is still needed (`docs/AB_TEST_PLAN.md`).
 
-The 2x2 is not doing well at lights-on: the air runs drier than target (mean 1.25 versus 1.0). The humidifier is capped by safety rules (mist ceiling 66% RH, stop at 69%, hard cap 70%) and the controller prefers staying safe over chasing the band. Improving this is the next tuning job and is part of the evaluation plan.
+### 2x2 known issue, Dec 6 fix, and the humidifier
+
+The 2x2 agent’s high over-cap time and weak lights-on VPD are a known issue, not a hidden footnote.
+
+A Dec 6 control-rule fix (`ctrl2x2.py`, plus `tent2x2.py` and `tent2x2_config.json`) adds 5-minute median RH smoothing, an early return from the exhaust floor before the cap is hit, a night RH guard, and adaptive humidifier pulse length. A model-based replay of the agent era (Nov 29, 12:27 PM to Dec 6, 3:30 AM ET) compares the old code to the new code (`eval/ctrlfix_20261206/BACKTEST.md`):
+
+| Metric (replay) | Old code | New code |
+|---|---|---|
+| Lights-on VPD within ±0.15 kPa | 27.4% | 22.8% |
+| Lights-on minutes per day with RH above 70 (single 1-minute readings) | 43.7 | 9.1 |
+
+The fix cuts over-cap minutes a lot and does not improve lights-on VPD in the replay (22.8% vs 27.4%; the logged run was 23.7% in band and 36.6 over-cap minutes/day). That tradeoff is accepted for now: staying under the 70% cap matters more than chasing in-band share with a fan-only policy. Raising the cap to 72 was tested in the sweep and was not deployed.
+
+The same backtest treats humidifier pulses as having zero effect, which matches the Dec 1–6 logs and a Dec 6, 9:49 AM ET test. Until misting actually raises tent RH, the 2x2 loop is mostly steering with the fan, and that is a large part of why lights-on VPD stays high and dry. The 2x2 A/B test does not start until this is fixed.
 
 ### Learned response model (shadow mode)
 
-A nightly job refits a small response model that predicts the change in temperature, RH and VPD about 25 minutes after a control action. It is only allowed to influence anything if it beats both baselines on a held-out test set. Latest nightly fit (Dec 5, 3:30 AM ET), 4x4, 769 held-out events:
+A nightly job refits a small response model that predicts the change in temperature, RH and VPD about 25 minutes after a control action. It is only allowed to influence anything if it beats both baselines on a held-out test set. Latest reported nightly fit (Dec 5, 2026, 3:30 AM ET), 4x4, 769 held-out events:
 
 | Metric (mean abs error) | Model | No-change baseline | Persistence baseline |
 |---|---|---|---|
@@ -71,59 +88,60 @@ To be clear about what "AI" means here:
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Tents
     T4[4x4 flower tent<br/>AC Infinity controller]
     T2[2x2 veg tent<br/>AC Infinity controller + BLE]
     SP[Zigbee soil probes]
   end
-  subgraph GrowRig[Grow rig, Ubuntu]
-    HA[Home Assistant OS VM<br/>integrations: AC Infinity, Zigbee, MQTT]
-    L4[loop.py<br/>4x4 control loop, 5 min timer]
-    L2[tent2x2.py<br/>2x2 control loop]
-    SE[Safety envelope<br/>rate limits, lockouts, caps, kill switches]
-    DH[dehum.py<br/>trigger-only dehumidifier AI]
-    LK[tentai_lock.py<br/>single writer lock]
-    DASH[dash/ web dashboard + phone page]
-    NR[Nightly pipeline<br/>ingest, clean, retrain, test gate]
-    SH[Shadow response model + MPC policy]
+  subgraph HAHub[Home Assistant]
+    HA[AC Infinity, Zigbee, MQTT integrations]
+  end
+  subgraph GrowRig[Grow rig]
+    L4[loop.py 4x4]
+    L2[tent2x2.py + ctrl2x2.py 2x2]
+    DH[dehum.py trigger-only AI]
+    LK[tentai_lock.py single writer]
+    ST[stage_io.py stage proposals]
+    PH[Phone: approve or not yet]
+    SH[Local response model, shadow only]
+    GT[Nightly retrain + test gate]
+    DASH[dash/ web and phone page]
   end
   subgraph Pi[Raspberry Pi]
-    BLE[tent2x2_ble.py<br/>BLE to MQTT relay]
-    AP[autopilot.py<br/>rule-based fallback]
-    WD[watchdog.py + tentalert]
-    BK[backup.sh<br/>archive, never pruned]
+    BLE[BLE to MQTT relay]
+    AP[Autopilot fallback]
+    WD[tentalert watchdog mesh]
   end
-  subgraph Main[Second PC]
-    TA[tentalert watchdog]
-    LLM[Local LLM / coding agent]
-    BK2[Backup target]
+  subgraph GrokSide[Grok]
+    API[xAI Grok API<br/>grunt work]
+    BOT[Grok Bot<br/>coding, tests, device control]
   end
   T4 --> HA
   T2 --> BLE --> HA
   SP --> HA
   HA <--> L4
   HA <--> L2
-  L4 --> SE
-  L2 --> SE
-  L4 --> DH --> SE
+  L4 --> DH
   LK --- L4
   LK --- L2
-  SE -->|bounded writes| HA
-  L4 --> SH
+  L4 --> ST
+  L2 --> ST
+  ST -->|proposal| PH
+  PH -->|approved only| ST
+  L4 -.-> SH
+  GT --> SH
   L4 --> DASH
-  NR --> SH
-  NR --> BK
-  NR --> BK2
-  WD -->|health, self-heal| L4
+  WD -->|self-heal, then page| L4
   WD --> AP
   AP -->|only if grow rig is down| BLE
-  TA --- WD
-  WD -->|ntfy / webhook| Alerts[Phone push and alert responder]
+  API -.-> BOT
+  BOT -.->|device control, never two writers| LK
 ```
 
+
 ### Control loops
-`loop.py` (4x4) and `tent2x2.py` (2x2) run on systemd timers. Each cycle reads sensors from Home Assistant's REST API, computes VPD, applies stage targets (`stages.py`, `STAGE_TARGETS.md`), and proposes at most one small step. The 4x4 loop manages the inline exhaust and canopy fans; the 2x2 loop manages a fan and a humidifier mist level. Lights and heaters are never written by the AI.
+`loop.py` (4x4) and `tent2x2.py` (2x2) run on systemd timers. Each cycle reads sensors from Home Assistant's REST API, computes VPD, applies stage targets (`stages.py`, `STAGE_TARGETS.md`), and proposes at most one small step. The 4x4 loop manages the inline exhaust and canopy fans; the 2x2 loop (`tent2x2.py` plus `ctrl2x2.py` helpers) manages a fan and a humidifier mist level. Stage changes are proposed and wait for a phone approval; they are never applied automatically. Lights and heaters are never written by the AI.
 
 ### Safety envelope
 Enforced in code, after the decision logic, so a bad decision cannot bypass it:
@@ -163,22 +181,16 @@ This project was built with Grok as the main engineer-in-the-loop:
 
 The development log, with timestamps and undo notes for each change, is kept in the live repo but is not included in this snapshot.
 
-## Evaluation plan (not yet run)
+## Evaluation plan
 
-Goal: show with data whether the AI keeps each tent in band better than the stock controller, without more device wear.
+The retrospective comparison above is not a controlled test. The planned test is a set of 10 randomised day pairs per tent, with the stock controller Auto tuned to the same targets as the agent. The primary metric is lights-on mean absolute VPD miss from the target centre. The agent passes only if it wins at least 8 of 10 pairs **and** is at least 0.05 kPa better on average **and** there is no safety regression (RH over-cap minutes and temperature excursions). Early-stop rules and the day-by-day schedule are in `docs/AB_TEST_PLAN.md`.
 
-Metrics, computed per tent and per light period:
-1. **In-band %**: share of one-minute readings within the target VPD band, plus temperature and RH bands.
-2. **Mean absolute deviation** of VPD from the target.
-3. **Overshoots**: count and total minutes outside the hard limits (and RH above the mold cap).
-4. **Device cycling**: changes per day per device, plus dehumidifier and humidifier on/off transitions.
-5. **Night RH spike recovery**: minutes from lights-off RH rise above the cap to back under it, and the peak RH.
-6. **Safety events**: stale data holds, guard blocks, watchdog escalations, writes that failed.
+Schedule, not started:
 
-Design:
-- A baseline period with the controller in charge, and **interleaved A/B days** (about 10 days each, alternating, with day assignment fixed in advance) so weather and growth stage affect both arms. Open-Meteo outdoor data is already logged for adjustment.
-- **Pass rule (to be fixed before the run):** the AI passes if in-band % is higher by a pre-set margin, overshoot minutes and mold-cap violations are not worse, and device cycling is no more than a set percent higher. Anything else is a fail, and it is reported as such.
-- Limits to state up front: one grow, two tents, a stage that changes over the test, and a very small number of days. Results will be indicative, not statistically strong.
+- 4x4 starts after the Dec 8, 2026 late-flower stage switch (targets RH 52–56%, VPD 1.3–1.4).
+- 2x2 starts after humidifier misting is fixed.
+
+Results: pending.
 
 ## Roadmap
 
@@ -193,7 +205,7 @@ Design:
 
 | Path | What it is |
 |---|---|
-| `loop.py`, `tent2x2.py`, `dehum.py`, `stages.py`, `tentai_lock.py` | Control loops, dehumidifier AI, stage targets, writer lock |
+| `loop.py`, `tent2x2.py`, `ctrl2x2.py`, `dehum.py`, `stages.py`, `tentai_lock.py` | Control loops, 2x2 helpers, dehumidifier AI, stage targets, writer lock |
 | `response_model.py`, `fit_response.py` | Learned response model and shadow policy comparison |
 | `stage_io.py`, `corrections.py`, `listener.py`, `dash_cmd.py` | Stage state, phone corrections, HA event listener, dashboard commands |
 | `dash/` | Web dashboard and phone page |
@@ -203,6 +215,8 @@ Design:
 | `config.example/` | What you need to configure; no secrets are stored here |
 | `test_*.py`, `run_tests.sh` | Unit tests |
 | `STAGE_TARGETS.md`, `STAGES_API.md`, `ROADMAP.md` | Target ranges with sources, stage state API, roadmap notes |
+| `eval/` | Agent vs controller analysis and the Dec 6 2x2 control-fix backtest |
+| `docs/AB_TEST_PLAN.md` | Interleaved A/B test plan (results pending) |
 
 ## Running the tests
 

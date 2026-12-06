@@ -34,7 +34,7 @@
   "up_floor_margin": 0.7,
   "down_rh_cap": 70,
   "exhaust_floor": 1,
-  "exhaust_floor_rh_release": 55,
+  "exhaust_floor_rh_release": 58,
   "watch_cold_f": 68,
   "watch_hot_f": 82,
   "watch_cold_level": 2,
@@ -85,7 +85,22 @@
     "pulse_settle_updates": 2,
     "rise_block_per_cycle": 3,
     "pulse_near_stop_margin": 3,
-    "rise_slope_block_15m": 1.5
+    "rise_slope_block_15m": 1.5,
+    "pulse_adaptive": {
+      "_comment": "ctrlfix 2026-12-06: pulse seconds = (target_peak_rh or pulse ceiling - smoothed RH) / max(learned gain, gain_floor), clamped [pulse_s_min, pulse_s_max]. gain_floor 0.12 %RH/s = healthy Nov 29-30 response (20 s pulse -> +2.2-2.5 on the 5-min median). Learned gain from the 5-min-median rise 3.5-9.5 min after each pulse (the next 5-min cycle) (fan unchanged). noresp_pulses pulses in a row under noresp_gain -> one quiet push per noresp_alert_hours (check water / mist).",
+      "enabled": true,
+      "target_peak_rh": null,
+      "gain_floor": 0.12,
+      "gain_init": 0.12,
+      "pulse_s_min": 10,
+      "ema": 0.3,
+      "measure_min": 3.5,
+      "measure_max_min": 9.5,
+      "noresp_pulses": 12,
+      "noresp_gain": 0.02,
+      "noresp_alert_hours": 12
+    },
+    "no_pulse_before_dark_min": 30
   },
   "stage": "veg",
   "settle_min": 20,
@@ -100,5 +115,28 @@
     "tent_temp_f": -1.5,
     "tent_rh": 0.0,
     "deployed_at": "2026-11-29T10:47:00-05:00"
-  }
+  },
+  "rh_smooth_min": 5,
+  "rh_vent_raw": 72,
+  "floor_return": {
+    "_comment": "ctrlfix 2026-12-06: when the fan is below exhaust_floor (0), step back to the floor when smoothed RH >= rh (68), or RH predicted ahead_min ahead >= pred_rh (72), or after max_dwell_min (25); between cycles an in-cycle watch (watch_min, poll 30 s, never past watch_cycle_budget_min after the cycle start) returns as soon as the 3-reading median >= watch_rh (68). Skips cooldown/reversal like the over-cap vent; hourly cap still applies and a step below the floor needs room for the return. exhaust_floor_rh_release 55->58 (smoothed RH). Backtest Nov 29-Dec 6: lit RH>70 43.7->9.1 min/day, lit VPD within 0.15 of 1.0 27.4->22.8%, fan changes 25->35/day. Every lit fan-0 episode Nov 29-Dec 5 ran 15-56 min and ended at/over the 70 cap.",
+    "enabled": true,
+    "rh": 68,
+    "pred_rh": 72,
+    "max_dwell_min": 25,
+    "ahead_min": 5,
+    "watch_min": 3.5,
+    "watch_rh": 68,
+    "watch_poll_s": 30,
+    "watch_cycle_budget_min": 3.5
+  },
+  "night_rh_guard": {
+    "_comment": "ctrlfix 2026-12-06: lights off, smoothed RH >= cap - margin (68) and temp >= night band low - temp_slack_f -> one step more exhaust (max max_level). Exhaust is not stepped back down for temp until RH <= cap - margin - release_below (64). Cooldown/reversal/hourly limits all apply.",
+    "enabled": true,
+    "margin": 2,
+    "temp_slack_f": 1.5,
+    "max_level": 2,
+    "release_below": 4
+  },
+  "_ctrlfix_20261206": "rh_smooth_min (5-min median RH for all 2x2 rules; single reading >= rh_vent_raw 72 still vents and the humidifier failsafe uses the worse of the two), floor_return (+ in-cycle watch), exhaust_floor_rh_release 55->58, night_rh_guard, humidifier.pulse_adaptive, humidifier.no_pulse_before_dark_min, settle counter now counts real RH sensor updates. Hard cap 70 / urgent 72 / mist stop 69 / pulse ceiling 66 unchanged. Undo: set rh_smooth_min 0 and enabled false on the three blocks, or restore bak/tent2x2_config.json.bak-20261206_ctrlfix."
 }
