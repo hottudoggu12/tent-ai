@@ -1,0 +1,7 @@
+[Unit]
+Description=tentalert peer watchdog check (cross-device mesh)
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 %h/.local/bin/tentalert check
+TimeoutStartSec=170

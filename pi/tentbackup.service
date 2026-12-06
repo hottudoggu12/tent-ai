@@ -1,0 +1,18 @@
+[Unit]
+Description=TentAI backup ingest on tentai-pi
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=piuser
+Group=piuser
+Nice=19
+IOSchedulingClass=idle
+IOSchedulingPriority=7
+Environment=HOME=/home/piuser
+WorkingDirectory=/srv/tentbackups
+ExecStart=/usr/local/lib/tentai-pi/backup.sh all
+
+[Install]
+WantedBy=multi-user.target

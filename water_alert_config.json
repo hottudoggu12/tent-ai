@@ -1,0 +1,55 @@
+{
+  "_comment": "Per-pot soil watering alerts. Edit water_now_pct and recover_pct anytime; the 5-minute timer picks up the file on the next check. This script only reads Home Assistant and sends ntfy. It never writes tent ports, loops, or HA. Thresholds are provisional: the Third Reality probes were paired 2026-12-01 ~14:38 ET, so there is only ~5 hours of history and no watering spike yet. After the first real watering, tweak these if the clear (recover) level does not match the post-water peak.",
+  "ha_urls": ["http://ha.example.lan", "http://ha-ts.example.lan"],
+  "token_file": "~/.config/tent/ha_token.txt",
+  "ntfy_server": "https://ntfy.sh",
+  "ntfy_topic": "",
+  "stale_sec": 7200,
+  "remind_sec": 21600,
+  "spike_pct": 8,
+  "spike_window_min": 45,
+  "arm_pct": 8,
+  "arm_checks": 3,
+  "stage_water_now_delta": {
+    "_comment": "Added to water_now_pct and recover_pct from the tent's stage in stage_state.json. Late flower is allowed to go a little drier.",
+    "veg": 0,
+    "flower_1_4": 0,
+    "flower_5_7": -2,
+    "flower_8_plus": -4
+  },
+  "probes": [
+    {
+      "id": "plant_a",
+      "plant": "Plant A",
+      "tent": "4x4",
+      "moisture": "sensor.soil_probe_1_soil_moisture",
+      "temperature": "sensor.soil_probe_1_temperature",
+      "battery": "sensor.soil_probe_1_battery",
+      "water_now_pct": 30,
+      "recover_pct": 36,
+      "note": "Settled near 28.9% after insertion on 2026-12-01, drifted to ~28.3% by evening. A 28.7% reading was already treated as time to water, so 30% will alert at/under that level. recover 36% is just above any reading seen so far and should trip after a real watering."
+    },
+    {
+      "id": "plant_b",
+      "plant": "Plant B",
+      "tent": "2x2",
+      "moisture": "sensor.soil_probe_2_soil_moisture",
+      "temperature": "sensor.soil_probe_2_temperature",
+      "battery": "sensor.soil_probe_2_battery",
+      "water_now_pct": 32,
+      "recover_pct": 40,
+      "note": "Stable at 53.7-54.0% since insertion (no dryback curve yet). 32% is about 40% dryback from that settled wet level; 2x2 is permanent veg so this waters a bit sooner than a mid-flower 50-55% dryback. Refine after the first watering spike."
+    },
+    {
+      "id": "plant_c",
+      "plant": "Plant C",
+      "tent": "2x2",
+      "moisture": "sensor.soil_probe_3_soil_moisture",
+      "temperature": "sensor.soil_probe_3_temperature",
+      "battery": "sensor.soil_probe_3_battery",
+      "water_now_pct": 28,
+      "recover_pct": 36,
+      "note": "Stable at 45.2-46.1% since insertion (no dryback curve yet). 28% is about 40% dryback from that settled wet level. Refine after the first watering spike."
+    }
+  ]
+}

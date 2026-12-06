@@ -1,0 +1,33 @@
+{
+ "device": "smallrig",
+ "health_kind": "smallrig",
+ "peers": [
+  {
+   "name": "pi",
+   "ping": [
+    "pi.example.lan",
+    "pi-ts.example.lan"
+   ],
+   "ssh": [
+    "piuser@pi.example.lan",
+    "piuser@pi-ts.example.lan"
+   ],
+   "health_sev": "urgent",
+   "health_short": "Pi autopilot loop dead"
+  },
+  {
+   "name": "mainrig",
+   "ping": [
+    "mainrig-ts.example.lan",
+    "mainrig.example.lan",
+    "mainrig-ts2.example.lan"
+   ],
+   "ssh": [
+    "mainuser@mainrig-ts.example.lan",
+    "mainuser@mainrig.example.lan"
+   ],
+   "ssh_optional": true
+  }
+ ],
+ "ntfy_topic": "YOUR_NTFY_TOPIC"
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.bak*
+*.log
+history/
+models/
+state*.json
+*.lock
+.env
+*secret*
+ha_token*

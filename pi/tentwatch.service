@@ -1,0 +1,16 @@
+[Unit]
+Description=Tent control watchdog on tentai-pi
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=piuser
+Group=piuser
+Nice=10
+Environment=HOME=/home/piuser
+WorkingDirectory=/var/lib/tentai-pi
+ExecStart=/usr/bin/python3 /usr/local/lib/tentai-pi/watchdog.py --once
+
+[Install]
+WantedBy=multi-user.target

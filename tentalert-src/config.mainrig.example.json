@@ -1,0 +1,32 @@
+{
+ "device": "mainrig",
+ "health_kind": "mainrig",
+ "peers": [
+  {
+   "name": "pi",
+   "ping": [
+    "pi.example.lan",
+    "pi-ts.example.lan"
+   ],
+   "ssh": [
+    "piuser@pi.example.lan",
+    "piuser@pi-ts.example.lan"
+   ],
+   "health_sev": "urgent",
+   "health_short": "Pi autopilot loop dead"
+  },
+  {
+   "name": "smallrig",
+   "ping": [
+    "growrig-ts.example.lan",
+    "growrig.example.lan"
+   ],
+   "ssh": [
+    "growuser@growrig-ts.example.lan",
+    "growuser@growrig.example.lan"
+   ],
+   "health_short": "small rig tent loops unhealthy"
+  }
+ ],
+ "ntfy_topic": "YOUR_NTFY_TOPIC"
+}

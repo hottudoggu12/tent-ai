@@ -1,0 +1,1266 @@
+#!/usr/bin/env python3
+"""tentalert - watchdog mesh with local self-heal for Owner's grow tents.
+
+Same script on tentai-pi, small rig (grow-rig) and main rig Ubuntu.
+Stdlib only. Never prints or logs the webhook secret or HA token.
+
+Commands:
+  tentalert check            peer checks (timer, every 2 min); heals first, then alerts
+  tentalert health           print this device's local health JSON (forced-command ssh)
+  tentalert sshd             forced-command dispatcher (health | heal-local | heal-tentalert)
+  tentalert heal-local       run this device's safe self-heals now
+  tentalert heal-tentalert   ensure this device's tentalert timer is running
+  tentalert boot             boot notice (oneshot after network + 60s); arms the clean-shutdown marker
+  tentalert shutdown-mark    called from ExecStop at clean shutdown
+  tentalert send --key K --sev info|warn|urgent --short "..." [--body "..."]
+  tentalert flush            try to send queued alerts as one backlog summary
+  tentalert --test           signed webhook TEST (ignore) only; bypasses dedupe
+  tentalert --test-urgent    signed webhook TEST of the unfixable-urgent path (test=true)
+  tentalert ntfy-test        send one ntfy push 'Tent alerts test'
+  tentalert dry              print checks / would-heal / would-alert, send nothing
+  tentalert status           show check counters / alert state
+Config: ~/.config/tentalert/config.json ; secret: ~/.config/tentalert/webhook_secret (600)
+Transport:
+  webhook (HMAC-SHA256, X-Tentalert-Signature) only for urgent issues that self-heal
+    could not fix, and for unexpected reboot; --test also uses the webhook (test=true)
+  ntfy: urgent unresolved (prio 5), warnings (prio 3), recovered (prio 3 from urgent / 2 otherwise);
+    successful self-heals are logged (and a low-prio ntfy once per episode)
+State:  ~/.local/state/tentalert/{state.json,queue/,tentalert.log}
+"""
+from __future__ import annotations
+
+import argparse, hashlib, hmac, json, os, socket, subprocess, sys, time, uuid
+import urllib.error, urllib.request
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+HOME = Path(os.path.expanduser("~"))
+CFG_DIR = HOME / ".config/tentalert"
+CFG_PATH = CFG_DIR / "config.json"
+SECRET_PATH = CFG_DIR / "webhook_secret"
+STATE_DIR = HOME / ".local/state/tentalert"
+STATE_PATH = STATE_DIR / "state.json"
+QUEUE_DIR = STATE_DIR / "queue"
+LOG_PATH = STATE_DIR / "tentalert.log"
+MARKER = STATE_DIR / "clean_shutdown"
+NIGHTLY_LOG = HOME / "tentai/history/nightly.log"
+NIGHTLY_BAK = HOME / "tentai/history/backups"
+
+DEFAULTS = {
+    "webhook_url": "",
+    "ntfy_server": "https://ntfy.sh", "ntfy_topic": "",
+    "dedupe_sec": 1800,           # same key at most once per 30 min
+    "fails_before_alert": 3,      # 3 x 2 min ~ 6 min
+    "remind_warn_sec": 6 * 3600,
+    "remind_urgent_sec": 2 * 3600,
+    "heal_max_attempts": 3,
+    "heal_backoff_sec": [0, 30, 60],
+    "nightly_deadline_hour": 6,
+    "peers": [], "ha": None, "health_kind": "generic",
+}
+
+
+def now() -> datetime:
+    return datetime.now(ET)
+
+
+def ts(dt: datetime | None = None) -> str:
+    return (dt or now()).strftime("%Y-%m-%d %H:%M:%S ET")
+
+
+def log(msg: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(f"{now().isoformat(timespec='seconds')} {msg}\n")
+    try:
+        if LOG_PATH.stat().st_size > 2_000_000:
+            LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
+    except OSError:
+        pass
+
+
+def cfg() -> dict:
+    c = dict(DEFAULTS)
+    if CFG_PATH.exists():
+        c.update(json.loads(CFG_PATH.read_text()))
+    c.setdefault("device", socket.gethostname())
+    return c
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_PATH.read_text())
+    except Exception:
+        return {"checks": {}, "sent": {}, "heals": {}}
+
+
+def save_state(st: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=1, sort_keys=True))
+    tmp.replace(STATE_PATH)
+
+
+def uptime_sec() -> float:
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except Exception:
+        return 0.0
+
+
+# ---------------------------------------------------------------- transport
+def _post(url: str, data: bytes, headers: dict, timeout: int = 20) -> int:
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def send_webhook(c: dict, payload: dict) -> int:
+    secret = SECRET_PATH.read_text().strip() if SECRET_PATH.exists() else ""
+    if not secret:
+        raise RuntimeError("no webhook_secret file")
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    t = str(int(time.time()))
+    sig = hmac.new(secret.encode(), t.encode() + b"." + raw, hashlib.sha256).hexdigest()
+    code = _post(c["webhook_url"], raw, {"Content-Type": "application/json",
+                                         "X-Tentalert-Signature": f"t={t},v1={sig}",
+                                         "User-Agent": "tentalert/3"})
+    if not 200 <= code < 300:
+        raise RuntimeError(f"webhook HTTP {code}")
+    return code
+
+
+def send_ntfy(c: dict, title: str, msg: str, prio: int) -> int:
+    topic = c.get("ntfy_topic")
+    if not topic:
+        raise RuntimeError("no ntfy_topic")
+    if prio >= 5:
+        tags = "rotating_light"
+    elif prio <= 2:
+        tags = "wrench"
+    else:
+        tags = "warning"
+    code = _post(f"{c.get('ntfy_server', 'https://ntfy.sh').rstrip('/')}/{topic}", msg[:3500].encode(),
+                 {"Title": title.encode("ascii", "replace").decode(), "Priority": str(prio), "Tags": tags})
+    if not 200 <= code < 300:
+        raise RuntimeError(f"ntfy HTTP {code}")
+    return code
+
+
+def make_payload(c: dict, sev: str, key: str, short: str, details: str, backlog: int = 0,
+                 test: bool = False) -> dict:
+    return {"device": c["device"], "severity": sev, "key": key, "short": short,
+            "details": details.rstrip() + footer(c), "ts_et": ts(), "backlog": backlog, "test": test}
+
+
+def footer(c: dict) -> str:
+    return (f"\n--\ndevice: {c['device']} ({socket.gethostname()})\nsent: {ts()}\n"
+            f"uptime: {int(uptime_sec() // 60)} min\nsource: tentalert\n")
+
+
+def enqueue(item: dict) -> None:
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    p = QUEUE_DIR / f"{int(time.time()*1000)}-{uuid.uuid4().hex[:6]}.json"
+    p.write_text(json.dumps(item))
+
+
+def route_channels(sev: str, *, recovered: bool = False, healed: bool = False,
+                   test: bool = False, force: tuple | list | None = None) -> list[str]:
+    """Webhook only for unresolved urgent (or an explicit --test). Everything else is ntfy/log."""
+    if force is not None:
+        return list(force)
+    if test:
+        return ["webhook"]
+    if healed:
+        return ["ntfy"]
+    if sev == "urgent" and not recovered:
+        return ["webhook", "ntfy"]
+    return ["ntfy"]
+
+
+def route_prio(sev: str, push: int | None, *, recovered: bool = False, healed: bool = False) -> int | None:
+    if push is not None:
+        return push
+    if healed:
+        return 2
+    if sev == "urgent" and not recovered:
+        return 5
+    if recovered:
+        return 3 if sev == "urgent" else 2
+    if sev == "warn":
+        return 3
+    return 2
+
+
+def deliver(c: dict, sev: str, short: str, body: str, key: str = "", push: int | None = None,
+            test: bool = False, channels: tuple | list | None = None,
+            recovered: bool = False, recovered_from: str | None = None,
+            healed: bool = False) -> bool:
+    """Send by routing rules. Failed channels are queued (except --test)."""
+    orig = recovered_from or sev
+    route_sev = orig if recovered or healed else sev
+    want = route_channels(route_sev, recovered=recovered, healed=healed, test=test, force=channels)
+    prio = route_prio(route_sev, push, recovered=recovered, healed=healed) if "ntfy" in want else None
+    item = {"sev": sev, "short": short, "body": body, "key": key or short, "prio": prio,
+            "created": ts(), "created_epoch": time.time(), "pending": []}
+    if not test:
+        flush(c, quiet=True)
+    backlog_pending = (not test) and any(QUEUE_DIR.glob("*.json")) if QUEUE_DIR.exists() else False
+    for ch in want:
+        if ch == "ntfy" and not prio:
+            continue
+        if backlog_pending:
+            item["pending"].append(ch); continue
+        try:
+            if ch == "webhook":
+                code = send_webhook(c, make_payload(c, sev, item["key"], short, body, test=test))
+            else:
+                code = send_ntfy(c, f"Tent {c['device']}: {short}", body, prio or 3)
+            log(f"sent {ch} HTTP {code}: {sev} {short}")
+        except Exception as e:
+            log(f"{ch} failed ({type(e).__name__}: {str(e)[:80]}); queued: {sev} {short}")
+            item["pending"].append(ch)
+    if item["pending"] and not test:
+        enqueue(item)
+    return not item["pending"]
+
+
+def flush(c: dict, quiet: bool = False) -> int:
+    items = []
+    for p in sorted(QUEUE_DIR.glob("*.json")) if QUEUE_DIR.exists() else []:
+        try:
+            items.append((p, json.loads(p.read_text())))
+        except Exception:
+            p.unlink(missing_ok=True)
+    if not items:
+        return 0
+    done_ch = {}
+    for ch in ("webhook", "ntfy"):
+        sel = [i for _, i in items if ch in i.get("pending", [])]
+        if not sel:
+            continue
+        sevs = sorted({i["sev"] for i in sel}, key=lambda s: ["info", "warn", "urgent"].index(s) if s in ("info", "warn", "urgent") else 0)
+        top = sevs[-1]
+        short = (f"[backlog] {sel[0]['short']}" if len(sel) == 1
+                 else f"[backlog x{len(sel)}] queued while offline")
+        parts = [f"Backlog: {len(sel)} alert(s) could not be delivered between {sel[0]['created']} and "
+                 f"{sel[-1]['created']} (network/HTTP unavailable). Conditions may have changed since; "
+                 f"later 'recovered' alerts supersede earlier ones.\n"]
+        for n, i in enumerate(sel, 1):
+            parts.append(f"===== {n}/{len(sel)}  queued {i['created']}  [{i['sev']}] {i['short']}\n{i['body'].rstrip()}\n")
+        # Never flush a warn/info backlog through the webhook (usage). Urgent only.
+        if ch == "webhook" and top != "urgent":
+            done_ch[ch] = True
+            for i in sel:
+                if "webhook" in i.get("pending", []):
+                    i["pending"] = [x for x in i["pending"] if x != "webhook"]
+            log(f"dropped non-urgent webhook backlog of {len(sel)}")
+            continue
+        try:
+            if ch == "webhook":
+                send_webhook(c, make_payload(c, top, "backlog", short, "\n".join(parts), backlog=len(sel)))
+            else:
+                send_ntfy(c, f"Tent {c['device']}: {short}", "\n".join(parts),
+                          max(i.get("prio") or 3 for i in sel))
+            done_ch[ch] = True
+            log(f"flushed {ch} backlog of {len(sel)}")
+        except Exception as e:
+            done_ch[ch] = False
+            log(f"flush {ch} failed ({type(e).__name__}); {len(sel)} still queued")
+            if not quiet:
+                print(f"flush {ch} failed: {type(e).__name__}")
+    n_done = 0
+    for p, i in items:
+        rest = [ch for ch in i.get("pending", []) if not done_ch.get(ch)]
+        if rest:
+            i["pending"] = rest; p.write_text(json.dumps(i))
+        else:
+            p.unlink(missing_ok=True); n_done += 1
+    return n_done if all(v for v in done_ch.values()) or not done_ch else -len(items)
+
+
+def alert(c: dict, st: dict, key: str, sev: str, short: str, body: str, force: bool = False) -> bool:
+    """Rate-limited send: same key at most once per dedupe_sec. Routing depends on severity."""
+    sent = st.setdefault("sent", {})
+    last = sent.get(key, 0)
+    if not force and time.time() - last < c["dedupe_sec"]:
+        log(f"dedupe skip {key}")
+        return False
+    sent[key] = time.time()
+    deliver(c, sev, short, body, key=key)
+    return True
+
+
+# ---------------------------------------------------------------- local health
+def sh(cmd: list[str], timeout: int = 10) -> tuple[int, str]:
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return r.returncode, (r.stdout or r.stderr).strip()
+    except Exception as e:
+        return 99, type(e).__name__
+
+
+def age_of(path: Path) -> float | None:
+    try:
+        return time.time() - path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def local_health(c: dict) -> dict:
+    kind = c.get("health_kind", "generic")
+    probs, facts = [], {"uptime_min": int(uptime_sec() // 60)}
+    if kind == "smallrig":
+        for t in ("tentai.timer", "tentai2x2.timer", "tentai-sample.timer"):
+            rc, out = sh(["systemctl", "--user", "is-active", t])
+            facts[t] = out
+            if out != "active":
+                probs.append(f"{t} is {out or 'unknown'}")
+        base = HOME / "tentai"
+        for name, lim in (("state.json", 900), ("state2x2.json", 900)):
+            a = age_of(base / name)
+            facts[f"{name}_age_s"] = None if a is None else int(a)
+            if a is None or a > lim:
+                probs.append(f"{name} stale ({'missing' if a is None else str(int(a//60)) + ' min'}; loop >15 min)")
+        sd = base / "history/samples"
+        files = sorted(sd.glob("*.csv")) if sd.exists() else []
+        a = age_of(files[-1]) if files else None
+        facts["samples_csv"] = files[-1].name if files else None
+        facts["samples_csv_age_s"] = None if a is None else int(a)
+        if a is None or a > 300:
+            probs.append(f"1-min sample csv stale ({'missing' if a is None else str(int(a//60)) + ' min'})")
+    elif kind == "pi":
+        for t in ("tentautopilot.timer", "tentwatch.timer", "tent2x2-ble.service"):
+            rc, out = sh(["systemctl", "is-active", t])
+            facts[t] = out
+            if out != "active":
+                probs.append(f"{t} is {out or 'unknown'}")
+        a = age_of(Path("/srv/tentbackups/logs/autopilot.log"))
+        facts["autopilot_log_age_s"] = None if a is None else int(a)
+        if a is None or a > 600:
+            probs.append(f"Pi autopilot log stale ({'missing' if a is None else str(int(a//60)) + ' min'})")
+    elif kind == "mainrig":
+        rc, out = sh(["systemctl", "is-active", "ollama"])
+        facts["ollama"] = out  # info only; never restarted here
+    return {"device": c["device"], "ok": not probs, "problems": probs, "facts": facts, "ts": ts()}
+
+
+def self_health_sev(c: dict, probs: list[str]) -> str:
+    kind = c.get("health_kind")
+    if kind == "pi" and any("tentautopilot" in p or "autopilot" in p or "tent2x2-ble" in p for p in probs):
+        return "urgent"
+    return "warn"
+
+
+# ---------------------------------------------------------------- systemd helpers
+def unit_active(name: str, user: bool = True) -> bool:
+    cmd = ["systemctl", "--user", "is-active", name] if user else ["systemctl", "is-active", name]
+    rc, out = sh(cmd)
+    return out == "active"
+
+
+def user_ctl(*args: str, timeout: int = 20) -> tuple[int, str]:
+    return sh(["systemctl", "--user", *args], timeout=timeout)
+
+
+def sys_sudo(*args: str, timeout: int = 30) -> tuple[int, str]:
+    return sh(["sudo", "-n", "systemctl", *args], timeout=timeout)
+
+
+def ensure_user_timer(timer: str) -> list[str]:
+    acts = []
+    rc, out = user_ctl("is-enabled", timer)
+    if out not in ("enabled", "enabled-runtime", "static"):
+        rc2, o2 = user_ctl("enable", "--now", timer)
+        acts.append(f"enable --now {timer} rc={rc2} {o2[:80]}")
+    elif not unit_active(timer, user=True):
+        rc2, o2 = user_ctl("start", timer)
+        acts.append(f"start {timer} rc={rc2} {o2[:80]}")
+    else:
+        acts.append(f"{timer} already active")
+    return acts
+
+
+def start_user_oneshot(service: str) -> list[str]:
+    """Kick a oneshot without waiting, and never start a second copy if it is already running."""
+    if unit_active(service, user=True):
+        return [f"{service} already running; not starting a second writer"]
+    rc, out = user_ctl("start", "--no-block", service)
+    return [f"start --no-block {service} rc={rc} {out[:80]}"]
+
+
+def ensure_sys_timer(timer: str) -> list[str]:
+    acts = []
+    rc, out = sh(["systemctl", "is-enabled", timer])
+    if out not in ("enabled", "enabled-runtime", "static"):
+        rc2, o2 = sys_sudo("enable", "--now", timer)
+        acts.append(f"sudo enable --now {timer} rc={rc2} {o2[:80]}")
+    elif not unit_active(timer, user=False):
+        rc2, o2 = sys_sudo("start", timer)
+        acts.append(f"sudo start {timer} rc={rc2} {o2[:80]}")
+    else:
+        acts.append(f"{timer} already active")
+    return acts
+
+
+def start_sys_oneshot(service: str, restart: bool = False) -> list[str]:
+    if not restart and unit_active(service, user=False):
+        return [f"{service} already running; left as-is"]
+    verb = "restart" if restart else "start"
+    rc, out = sys_sudo(verb, "--no-block", service)
+    return [f"sudo {verb} --no-block {service} rc={rc} {out[:80]}"]
+
+
+# ---------------------------------------------------------------- probes
+def ping_ok(host: str) -> bool:
+    try:
+        return subprocess.run(["ping", "-c", "1", "-W", "2", host], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except Exception:
+        return False
+
+
+def ssh_run(peer: dict, remote_cmd: str, timeout: int = 30) -> tuple[dict | None, str]:
+    last = ""
+    key = str(CFG_DIR / "id_tentalert")
+    for tgt in peer.get("ssh", []):
+        try:
+            r = subprocess.run(["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
+                                "-o", f"UserKnownHostsFile={CFG_DIR / 'known_hosts'}", tgt, remote_cmd],
+                               capture_output=True, text=True, timeout=timeout)
+            if r.returncode == 0:
+                out = (r.stdout or "").strip()
+                try:
+                    return json.loads(out), f"ssh {tgt} {remote_cmd} ok"
+                except Exception:
+                    return {"ok": True, "raw": out[:300]}, f"ssh {tgt} {remote_cmd} ok (non-json)"
+            last = f"ssh {tgt} rc={r.returncode} {(r.stderr or '').strip()[:120]}"
+        except Exception as e:
+            last = f"ssh {tgt} {type(e).__name__}"
+    return None, last or "no ssh targets"
+
+
+def ssh_health(peer: dict) -> tuple[dict | None, str]:
+    return ssh_run(peer, "health", timeout=25)
+
+
+def peer_by_name(c: dict, name: str) -> dict | None:
+    for p in c.get("peers", []):
+        if p.get("name") == name:
+            return p
+    return None
+
+
+def probe_peer(c: dict, peer: dict) -> list[tuple[str, bool, str, str, str]]:
+    """Returns list of (key, ok, sev, short, detail)."""
+    name = peer["name"]
+    pings = {h: ping_ok(h) for h in peer.get("ping", [])}
+    health, how = (None, "ssh not configured")
+    if peer.get("ssh"):
+        health, how = ssh_health(peer)
+    reach = any(pings.values()) or health is not None
+    pdesc = ", ".join(f"{h}={'up' if v else 'no reply'}" for h, v in pings.items())
+    detail = f"ping: {pdesc or 'n/a'}\nhealth probe: {how}"
+    out = [(f"{name}-down", reach, peer.get("down_sev", "warn"), f"{name} unreachable", detail)]
+    if reach and peer.get("ssh"):
+        if health is None:
+            hok = bool(peer.get("ssh_optional"))  # e.g. main rig booted into Windows
+            out.append((f"{name}-health", hok, "warn", f"{name} health probe failed",
+                        detail + "\n(host answers ping but the tentalert health probe failed)"))
+        else:
+            probs = health.get("problems", [])
+            body = detail + "\nproblems:\n  " + ("\n  ".join(probs) or "none") + \
+                "\nfacts: " + json.dumps(health.get("facts", {}), sort_keys=True)
+            out.append((f"{name}-health", not probs, peer.get("health_sev", "warn"),
+                        peer.get("health_short", f"{name} unhealthy"), body))
+    return out
+
+
+def ha_get(c: dict, eid: str) -> dict | None:
+    ha = c["ha"]
+    tok = Path(os.path.expanduser(ha["token_file"])).read_text(encoding="utf-8-sig").strip()
+    for base in ha["urls"]:
+        try:
+            req = urllib.request.Request(f"{base.rstrip('/')}/api/states/{eid}",
+                                         headers={"Authorization": "Bearer " + tok})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return json.loads(r.read())
+        except Exception:
+            continue
+    return None
+
+
+
+def entity_report_dt(d) -> datetime | None:
+    """Prefer HA last_reported (updates even when the value is unchanged), else last_updated."""
+    if not d:
+        return None
+    return parse_ts(d.get("last_reported")) or parse_ts(d.get("last_updated"))
+
+
+def entity_available(d) -> bool:
+    return bool(d) and d.get("state") not in (None, "unavailable", "unknown", "")
+
+
+def parse_ts(raw) -> datetime | None:
+    if not raw:
+        return None
+    s = str(raw).strip().replace("Z", "+00:00")
+    for f in (None, "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.fromisoformat(s) if f is None else datetime.strptime(s, f)
+            return dt if dt.tzinfo else dt.replace(tzinfo=ET)
+        except ValueError:
+            pass
+    return None
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def probe_ha(c: dict) -> list[tuple[str, bool, str, str, str]]:
+    ha = c["ha"]
+    out = []
+    n = now()
+    hb = {}
+    for eid in (ha["cycle_entity"], ha["heartbeat_2x2"]):
+        hb[eid] = ha_get(c, eid)
+    if all(v is None for v in hb.values()):
+        return [("ha-down", False, "warn", "Home Assistant unreachable",
+                 f"Could not read {', '.join(hb)} from {', '.join(ha['urls'])}. Tent range checks skipped.")]
+    out.append(("ha-down", True, "warn", "Home Assistant unreachable", ""))
+    ages = {}
+    for eid, d in hb.items():
+        dt = parse_ts(d.get("state")) if d else None
+        dt = dt or (parse_ts(d.get("last_updated")) if d else None)
+        ages[eid] = None if dt is None else (n - dt.astimezone(ET)).total_seconds()
+    lim = ha.get("loop_stale_sec", 900)
+    stale = [f"{e} age {'unknown' if a is None else str(int(a // 60)) + ' min'}" for e, a in ages.items()
+             if a is None or a > lim]
+    out.append(("smallrig-loops", not stale, "warn", "small rig tent loops stale >15 min",
+                "Small rig loop heartbeats in HA:\n  " + "\n  ".join(
+                    f"{e}: {'unknown' if a is None else str(int(a)) + ' s'}" for e, a in ages.items())
+                + f"\nlimit: {lim} s. Pi autopilot takes over after its own 3 stale checks (if LIVE)."))
+    for tname, t in ha["tents"].items():
+        T, H = ha_get(c, t["temp"]), ha_get(c, t["rh"])
+        tv = num(T.get("state")) if T else None
+        hv = num(H.get("state")) if H else None
+        if tv is not None:
+            tv += t.get("temp_offset_f", 0.0)
+        tage = None
+        if T and parse_ts(T.get("last_updated")):
+            tage = (n - parse_ts(T["last_updated"]).astimezone(ET)).total_seconds()
+        sens_ok = tv is not None and hv is not None and (tage is None or tage <= t.get("stale_sec", 900))
+        out.append((f"{tname}-sensor", sens_ok, "warn", f"{tname} sensor unreadable/stale",
+                    f"{tname}: temp={tv} rh={hv} temp_age_s={None if tage is None else int(tage)}"))
+        if not sens_ok:
+            continue
+        why = []
+        if tv > t["temp_hi"]: why.append(f"temp {tv:.1f}F > {t['temp_hi']}F")
+        if tv < t["temp_lo"]: why.append(f"temp {tv:.1f}F < {t['temp_lo']}F")
+        if hv > t["rh_hi"]: why.append(f"RH {hv:.1f}% > {t['rh_hi']}%")
+        if hv < t["rh_lo"]: why.append(f"RH {hv:.1f}% < {t['rh_lo']}%")
+        out.append((f"{tname}-range", not why, "urgent", f"{tname} OUT OF SAFE RANGE",
+                    f"{tname} reading at {ts()}: temp {tv:.1f}F, RH {hv:.1f}%\n"
+                    f"safe range: {t['temp_lo']}-{t['temp_hi']}F, RH {t['rh_lo']}-{t['rh_hi']}%\n"
+                    f"breach: {'; '.join(why) or 'none'}"))
+    return out
+
+
+
+def probe_soil(c: dict, st: dict) -> list[tuple[str, bool, str, str, str]]:
+    """Read-only soil probe checks. Alerts go through ntfy like other tent warnings.
+
+    Dry-soil warnings stay silent until a probe has read above the arm threshold
+    for several checks, so unplanted 0% readings do not fire. Once armed, a drop
+    below soil_dry_pct warns, and hysteresis holds the alert until soil_recover_pct.
+    Battery < soil_batt_lo and no report from any of the probe's sensors for soil_stale_sec also warn (last_reported preferred, else last_updated). No healer.
+    """
+    ha = c.get("ha") or {}
+    probes = ha.get("soil_probes") or []
+    if not probes:
+        return []
+    dry = float(ha.get("soil_dry_pct", 25))
+    recover = float(ha.get("soil_recover_pct", 30))
+    arm_pct = float(ha.get("soil_arm_pct", 8))
+    arm_n = int(ha.get("soil_arm_checks", 3))
+    batt_lo = float(ha.get("soil_batt_lo", 20))
+    batt_ok = float(ha.get("soil_batt_recover", 25))
+    stale = int(ha.get("soil_stale_sec", 7200))
+    soil = st.setdefault("soil", {})
+    out: list[tuple[str, bool, str, str, str]] = []
+    n = now()
+    for p in probes:
+        pid = str(p.get("id") or p.get("plant") or "")
+        plant = p.get("plant") or p.get("name") or f"Soil Probe {pid}"
+        tent = p.get("tent") or ""
+        where = f"{plant} in the {tent}" if tent else plant
+        rec = soil.setdefault(pid, {"armed": False, "arm_hits": 0, "dry": False, "batt_low": False})
+        mid = p.get("moisture") or ""
+        M = ha_get(c, mid) if mid else None
+        B = ha_get(c, p["battery"]) if p.get("battery") else None
+        T = ha_get(c, p["temperature"]) if p.get("temperature") else None
+        mv = num(M.get("state")) if M else None
+        tv = num(T.get("state")) if T else None
+        bv = num(B.get("state")) if B else None
+        # Availability uses the newest last_reported (preferred) or last_updated
+        # across moisture, temperature, and battery. A stuck-but-live moisture
+        # value (unchanged last_updated) must not page if another sensor, or
+        # last_reported, is still fresh. Alert only if every sensor is
+        # unavailable/unknown/missing, or nothing for this probe reported within
+        # soil_stale_sec.
+        newest = None
+        for e in (M, T, B):
+            dt = entity_report_dt(e)
+            if dt is not None and (newest is None or dt > newest):
+                newest = dt
+        any_up = any(entity_available(e) for e in (M, T, B))
+        if any_up:
+            rec["last_seen"] = time.time()
+            rec.pop("first_miss", None)
+            age = None if newest is None else (n - newest.astimezone(ET)).total_seconds()
+            avail_ok = age is None or age <= stale
+        else:
+            if newest is not None:
+                age = (n - newest.astimezone(ET)).total_seconds()
+                if age <= stale:
+                    rec["last_seen"] = time.time()
+                    rec.pop("first_miss", None)
+                    avail_ok = True
+                else:
+                    avail_ok = False
+            else:
+                if rec.get("last_seen") is None:
+                    rec.setdefault("first_miss", time.time())
+                    missed_for = time.time() - rec["first_miss"]
+                else:
+                    missed_for = time.time() - rec["last_seen"]
+                age = missed_for
+                avail_ok = missed_for <= stale
+        age_m = None if age is None else int(age // 60)
+        states = []
+        for label, e in (("moisture", M), ("temp", T), ("batt", B)):
+            states.append(f"{label}={((e or {}).get('state') if e else 'no response')}")
+        out.append((
+            f"soil{pid}-avail", avail_ok, "warn",
+            f"{plant} probe unavailable >2h",
+            f"{where}: {' '.join(states)} newest_report_age={age_m} min (limit {stale // 60} min).",
+        ))
+        if bv is not None:
+            if rec.get("batt_low"):
+                batt_ok_flag = bv >= batt_ok
+            else:
+                batt_ok_flag = bv >= batt_lo
+            rec["batt_low"] = not batt_ok_flag
+            out.append((
+                f"soil{pid}-batt", batt_ok_flag, "warn",
+                f"{plant} battery {bv:.0f}%",
+                f"{where}: battery {bv:.0f}% (warn below {batt_lo:.0f}%, clear at {batt_ok:.0f}%).",
+            ))
+        if not avail_ok or mv is None:
+            continue
+        if not rec.get("armed"):
+            if mv >= arm_pct:
+                rec["arm_hits"] = int(rec.get("arm_hits") or 0) + 1
+                if rec["arm_hits"] >= arm_n:
+                    rec["armed"] = True
+                    log(f"soil probe {pid} {plant} armed at {mv}%")
+            else:
+                rec["arm_hits"] = 0
+            continue
+        if rec.get("dry"):
+            is_ok = mv >= recover
+        else:
+            is_ok = mv >= dry
+        rec["dry"] = not is_ok
+        out.append((
+            f"soil{pid}-dry", is_ok, "warn",
+            f"{plant} soil dry ({mv:.1f}%)",
+            f"{where}: soil moisture {mv:.1f}% (warn below {dry:.0f}%, clear at {recover:.0f}%). "
+            f"Soil temp {tv if tv is not None else 'n/a'}F. Read-only; no watering actuation.",
+        ))
+    return out
+
+
+def _nightly_today_section(text: str, day: datetime) -> str:
+    """Return the log chunk for today's run, or empty."""
+    stamp = day.strftime("%Y-%m-%d")
+    pretty = day.strftime("%b")  # 'Dec'
+    day_n = str(day.day)
+    chunks, cur = [], []
+    for line in text.splitlines():
+        if line.startswith("====="):
+            if cur:
+                chunks.append("\n".join(cur))
+            cur = [line]
+        else:
+            if cur:
+                cur.append(line)
+    if cur:
+        chunks.append("\n".join(cur))
+    today = []
+    for ch in chunks:
+        head = ch.splitlines()[0] if ch else ""
+        if stamp in ch or (pretty in head and day_n in head and str(day.year) in head):
+            today.append(ch)
+    return "\n".join(today)
+
+
+def probe_nightly(c: dict) -> list[tuple[str, bool, str, str, str]]:
+    """After ~6 AM ET, warn if the 3:30 AM training/review run or its backup did not succeed."""
+    if c.get("health_kind") != "smallrig":
+        return []
+    n = now()
+    if n.hour < int(c.get("nightly_deadline_hour", 6)):
+        return []
+    stamp = n.strftime("%Y-%m-%d")
+    details = []
+    run_ok = False
+    bak_ok = False
+    rc, show = sh(["systemctl", "--user", "show", "tentai-nightly.service",
+                   "-p", "Result", "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp",
+                   "-p", "ActiveState"], timeout=8)
+    facts = {}
+    for line in (show or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            facts[k] = v
+    ts_exit = parse_ts(facts.get("ExecMainExitTimestamp"))
+    if ts_exit:
+        ts_exit = ts_exit.astimezone(ET)
+        details.append(f"systemd exit: {ts_exit.strftime('%Y-%m-%d %H:%M:%S ET')} "
+                       f"result={facts.get('Result')} status={facts.get('ExecMainStatus')}")
+        same_day = ts_exit.date() == n.date()
+        if same_day and facts.get("Result") == "success" and facts.get("ExecMainStatus") in ("0", "0/SUCCESS", ""):
+            run_ok = True
+        elif same_day:
+            details.append("systemd nightly did not finish successfully today")
+        else:
+            details.append("systemd nightly last exit was not today")
+    else:
+        details.append("no systemd ExecMainExitTimestamp for tentai-nightly.service")
+    section = ""
+    if NIGHTLY_LOG.exists():
+        try:
+            section = _nightly_today_section(NIGHTLY_LOG.read_text(errors="replace"), n)
+        except OSError as e:
+            details.append(f"could not read nightly.log: {type(e).__name__}")
+    else:
+        details.append("history/nightly.log missing")
+    if section:
+        if "all tests passed" in section:
+            details.append("log: all tests passed")
+        else:
+            details.append("log: missing 'all tests passed'")
+        if "nightly done" in section:
+            details.append("log: nightly done")
+            run_ok = run_ok or True
+        else:
+            details.append("log: missing 'nightly done'")
+            run_ok = False
+        if "ubuntu fallback backup OK" in section:
+            bak_ok = True
+            details.append("backup: ubuntu fallback OK")
+        elif "remote backup OK" in section or "local backup OK" in section:
+            bak_ok = True
+            details.append("backup: delivered (Windows or local F: root)")
+        elif "ubuntu fallback backup FAILED" in section or "ubuntu fallback probe failed" in section:
+            details.append("backup: ubuntu fallback FAILED")
+        elif "remote backup FAILED" in section or "kept local copy" in section:
+            details.append("backup: off-box copy did not land; local archive only")
+        else:
+            details.append("backup: no success line in today's log")
+    else:
+        details.append("no nightly.log section for today")
+        run_ok = False
+    arch = NIGHTLY_BAK / f"tentai-{stamp}.tar.gz"
+    a = age_of(arch)
+    if a is None:
+        details.append(f"local archive missing: {arch.name}")
+        fresh = False
+    elif a > 20 * 3600:
+        details.append(f"local archive stale ({int(a // 3600)} h): {arch.name}")
+        fresh = False
+    else:
+        details.append(f"local archive {arch.name} age {int(a // 60)} min")
+        fresh = True
+    ok = bool(run_ok and bak_ok and fresh)
+    return [("nightly-run", ok, "warn", "nightly training/backup did not succeed",
+             "3:30 AM ET nightly ingest/retrain/backup check (deadline 6 AM ET).\n" + "\n".join(details))]
+
+
+def probe_self(c: dict) -> list[tuple[str, bool, str, str, str]]:
+    h = local_health(c)
+    if c.get("health_kind") == "mainrig" and not h["problems"]:
+        # main rig has no owned tent services; skip a standing self-health row
+        return []
+    if c.get("health_kind") not in ("smallrig", "pi"):
+        return []
+    sev = self_health_sev(c, h["problems"])
+    short = "local tent services unhealthy" if c.get("health_kind") == "smallrig" else "local Pi autopilot/BLE unhealthy"
+    body = "problems:\n  " + ("\n  ".join(h["problems"]) or "none") + "\nfacts: " + json.dumps(h["facts"], sort_keys=True)
+    return [("self-health", h["ok"], sev, short, body)]
+
+
+# ---------------------------------------------------------------- self-heal
+def heal_rec(st: dict, key: str) -> dict:
+    return st.setdefault("heals", {}).setdefault(key, {"attempts": 0, "last": 0, "ok": None})
+
+
+def heal_allowed(st: dict, key: str, c: dict) -> tuple[bool, str]:
+    rec = heal_rec(st, key)
+    max_a = int(c.get("heal_max_attempts", 3))
+    if rec.get("attempts", 0) >= max_a:
+        return False, f"cap reached ({rec['attempts']}/{max_a})"
+    backs = c.get("heal_backoff_sec") or [0, 30, 60]
+    wait = backs[min(int(rec.get("attempts", 0)), len(backs) - 1)]
+    if rec.get("last") and time.time() - rec["last"] < wait:
+        return False, f"backoff {wait}s (attempt {rec['attempts']})"
+    return True, "ok"
+
+
+def record_heal(st: dict, key: str, ok: bool, actions: list[str]) -> dict:
+    rec = heal_rec(st, key)
+    rec["attempts"] = int(rec.get("attempts", 0)) + 1
+    rec["last"] = time.time()
+    rec["ok"] = ok
+    rec["at"] = ts()
+    rec["actions"] = list(actions)[:8]
+    log(f"heal {key} attempt {rec['attempts']}: ok={ok} {'; '.join(actions)[:400]}")
+    return rec
+
+
+def clear_heal(st: dict, key: str) -> None:
+    heals = st.get("heals") or {}
+    if key in heals:
+        heals.pop(key, None)
+
+
+def do_heal_tentalert(c: dict) -> dict:
+    acts = []
+    if c.get("health_kind") == "pi":
+        acts += ensure_sys_timer("tentalert-check.timer")
+        ok = unit_active("tentalert-check.timer", user=False)
+    else:
+        acts += ensure_user_timer("tentalert-check.timer")
+        ok = unit_active("tentalert-check.timer", user=True)
+    # never restart tentalert-boot.service (that would send a boot notice)
+    return {"ok": ok, "actions": acts, "device": c["device"]}
+
+
+def do_heal_local(c: dict, want: str | None = None) -> dict:
+    """Safe local fixes only. Never writes 4x4 ports, never touches the heater or HA VM,
+    never starts a second loop writer, never flips TENTAUTOPILOT_LIVE."""
+    kind = c.get("health_kind")
+    h = local_health(c)
+    probs = h["problems"]
+    acts: list[str] = []
+    if kind == "smallrig":
+        pairs = [
+            ("tentai.timer", "tentai.service", ("tentai.timer", "state.json")),
+            ("tentai2x2.timer", "tentai2x2.service", ("tentai2x2.timer", "state2x2.json")),
+            ("tentai-sample.timer", "tentai-sample.service", ("tentai-sample.timer", "sample")),
+        ]
+        for timer, svc, markers in pairs:
+            if want == "loops" and "sample" in timer:
+                continue
+            relevant = (not probs) or any(m in p for p in probs for m in markers)
+            # when called with current problems, only touch matching units;
+            # when all healthy, do nothing.
+            if probs and not any(m in p for p in probs for m in markers):
+                continue
+            if not probs:
+                continue
+            acts += ensure_user_timer(timer)
+            if any(m in p and "timer" not in p.split()[0] for p in probs for m in markers[1:]):
+                acts += start_user_oneshot(svc)
+            elif any(timer in p for p in probs) and not unit_active(svc, user=True):
+                # timer was down; kicking one cycle is safe if the oneshot is idle
+                acts += start_user_oneshot(svc)
+        if not acts and probs:
+            # timers are up but something else (stale state) — kick the matching oneshots
+            if any("state.json" in p and "state2x2" not in p for p in probs):
+                acts += start_user_oneshot("tentai.service")
+            if any("state2x2.json" in p for p in probs):
+                acts += start_user_oneshot("tentai2x2.service")
+            if any("sample" in p for p in probs):
+                acts += start_user_oneshot("tentai-sample.service")
+    elif kind == "pi":
+        if any("tentautopilot" in p or "autopilot" in p for p in probs) or want == "pilot":
+            acts += ensure_sys_timer("tentautopilot.timer")
+            if any("autopilot log" in p for p in probs):
+                acts += start_sys_oneshot("tentautopilot.service", restart=False)
+        if any("tentwatch" in p for p in probs):
+            acts += ensure_sys_timer("tentwatch.timer")
+            acts += start_sys_oneshot("tentwatch.service", restart=False)
+        if any("tent2x2-ble" in p for p in probs) or want == "ble":
+            # Restart only when the BLE unit itself is unhealthy
+            acts += start_sys_oneshot("tent2x2-ble.service", restart=not unit_active("tent2x2-ble.service", user=False)
+                                      or want == "ble")
+        if want == "pilot" and not any("tentautopilot" in a or "tentautopilot" in str(acts) for a in acts):
+            acts += ensure_sys_timer("tentautopilot.timer")
+    elif kind == "mainrig":
+        acts += do_heal_tentalert(c)["actions"]
+    else:
+        acts.append("no local healers on this health_kind")
+    # re-evaluate
+    h2 = local_health(c)
+    ok = not h2["problems"] if kind in ("smallrig", "pi") else True
+    return {"ok": ok, "actions": acts or ["nothing to do"], "device": c["device"],
+            "problems_before": probs, "problems_after": h2["problems"]}
+
+
+def do_heal_nightly(c: dict) -> dict:
+    acts = []
+    if unit_active("tentai-nightly.service", user=True):
+        return {"ok": False, "actions": ["tentai-nightly.service already running"]}
+    rc, out = user_ctl("start", "--no-block", "tentai-nightly.service")
+    acts.append(f"start --no-block tentai-nightly.service rc={rc} {out[:80]}")
+    return {"ok": False, "actions": acts}  # success is decided by a later probe
+
+
+def try_heal(c: dict, st: dict, key: str, detail: str, dry: bool = False) -> tuple[bool, bool, list[str]]:
+    """Return (attempted, recovered, actions)."""
+    healer = healer_for(c, key)
+    if not healer:
+        return False, False, ["no healer"]
+    ok_to, why = heal_allowed(st, key, c)
+    if not ok_to:
+        return False, False, [why]
+    if dry:
+        return True, False, [f"DRY would heal {key} via {healer}"]
+    result: dict = {"ok": False, "actions": ["unset"]}
+    if healer == "local":
+        result = do_heal_local(c)
+    elif healer == "tentalert-local":
+        result = do_heal_tentalert(c)
+    elif healer == "nightly":
+        result = do_heal_nightly(c)
+    elif healer == "ble":
+        result = do_heal_local(c, want="ble") if c.get("health_kind") == "pi" else {"ok": False, "actions": ["ble healer only on the Pi"]}
+        if c.get("health_kind") == "pi":
+            result = {"ok": False, "actions": start_sys_oneshot("tent2x2-ble.service", restart=True)}
+            # not considered recovered until the next HA probe
+    elif healer == "loops-and-pilot":
+        acts = []
+        if c.get("health_kind") == "smallrig":
+            r = do_heal_local(c, want="loops")
+            acts += r.get("actions", [])
+            result = r
+        else:
+            peer = peer_by_name(c, "smallrig")
+            if peer:
+                data, how = ssh_run(peer, "heal-local", timeout=40)
+                acts.append(how)
+                if data:
+                    acts += [str(x) for x in data.get("actions", [])][:6]
+                    result = data
+            else:
+                acts.append("no smallrig peer to heal-local")
+        if c.get("health_kind") == "pi":
+            acts += ensure_sys_timer("tentautopilot.timer")
+            acts += start_sys_oneshot("tentautopilot.service", restart=False)
+            acts.append("Pi tentautopilot kicked; LIVE/DRYRUN flags were not changed "
+                        "(autopilot stays log-only until Owner flips TENTAUTOPILOT_LIVE)")
+        result = {"ok": bool(result.get("ok")), "actions": acts}
+    elif healer == "peer":
+        name = key.split("-")[0]
+        peer = peer_by_name(c, name)
+        acts = []
+        if not peer:
+            result = {"ok": False, "actions": ["no peer config"]}
+        else:
+            # If the health probe itself failed, restart tentalert on the peer first.
+            if "health probe failed" in (detail or "") or "ssh " in (detail or "") and "ok" not in (detail or "").split("\n")[-1]:
+                data_t, how_t = ssh_run(peer, "heal-tentalert", timeout=30)
+                acts.append(how_t)
+                if data_t:
+                    acts += [str(x) for x in data_t.get("actions", [])][:4]
+            data, how = ssh_run(peer, "heal-local", timeout=40)
+            acts.append(how)
+            recovered = False
+            if data:
+                acts += [str(x) for x in data.get("actions", [])][:6]
+                recovered = bool(data.get("ok"))
+            health, how_h = ssh_health(peer)
+            acts.append(how_h)
+            if health is not None:
+                recovered = not health.get("problems")
+            result = {"ok": recovered, "actions": acts}
+    rec = record_heal(st, key, bool(result.get("ok")), result.get("actions") or [])
+    return True, bool(result.get("ok")), result.get("actions") or []
+
+
+def healer_for(c: dict, key: str) -> str | None:
+    if key == "self-health":
+        return "local"
+    if key == "nightly-run":
+        return "nightly" if c.get("health_kind") == "smallrig" else None
+    if key == "smallrig-loops":
+        return "loops-and-pilot"
+    if key == "2x2-sensor":
+        return "ble" if c.get("health_kind") == "pi" else None
+    if key.endswith("-health"):
+        return "peer"
+    # unreachable hosts, HA down, range breaches, 4x4 sensors: no safe healer
+    return None
+
+
+def note_healed(c: dict, st: dict, key: str, short: str, actions: list[str], dry: bool) -> None:
+    """Successful self-heal: log always; low-prio ntfy once per episode; never webhook."""
+    flag = f"healed:{key}"
+    sent = st.setdefault("sent", {})
+    body = (f"SELF-HEALED: {short}\nkey: {key}\nat: {ts()}\n"
+            f"actions:\n  " + "\n  ".join(actions or ["(none)"]) +
+            "\nResponder webhook was not called.")
+    log(f"self-heal success {key}: {'; '.join(actions)[:300]}")
+    if dry:
+        return
+    if time.time() - sent.get(flag, 0) < c["dedupe_sec"]:
+        return
+    sent[flag] = time.time()
+    deliver(c, "info", f"self-healed: {short}", body, key=flag, healed=True)
+
+
+# ---------------------------------------------------------------- main loop
+def run_check(c: dict, dry: bool = False) -> None:
+    st = load_state()
+    st["last_alive"] = time.time()
+    checks = st.setdefault("checks", {})
+    results: list[tuple[str, bool, str, str, str]] = []
+    results += probe_self(c)
+    for peer in c.get("peers", []):
+        results += probe_peer(c, peer)
+    if c.get("ha"):
+        try:
+            ha_results = probe_ha(c)
+            results += ha_results
+            ha_up = not (len(ha_results) == 1 and ha_results[0][0] == "ha-down" and not ha_results[0][1])
+            if ha_up:
+                results += probe_soil(c, st)
+        except Exception as e:
+            log(f"ha probe error {type(e).__name__}")
+    try:
+        results += probe_nightly(c)
+    except Exception as e:
+        log(f"nightly probe error {type(e).__name__}")
+    downs = {k: ok for k, ok, *_ in results}
+    if "smallrig-down" in downs and "mainrig-down" in downs:
+        both = not downs["smallrig-down"] and not downs["mainrig-down"]
+        results.append(("bothrigs-down", not both, "urgent", "BOTH RIGS DOWN",
+                        "Neither the small rig nor the main rig answers ping or the health probe. "
+                        "Tent AI loops are not running; Pi autopilot is the only controller "
+                        "(LIVE writes stay off until Owner flips TENTAUTOPILOT_LIVE)."))
+    # Self-heal failing checks before we increment alert counters / send.
+    healed_keys = set()
+    post: list[tuple[str, bool, str, str, str]] = []
+    for key, ok, sev, short, detail in results:
+        if ok:
+            post.append((key, ok, sev, short, detail))
+            continue
+        attempted, recovered, actions = try_heal(c, st, key, detail, dry=dry)
+        if attempted:
+            detail = detail + "\nself-heal:\n  " + "\n  ".join(actions)
+            if recovered:
+                healed_keys.add(key)
+                if not dry:
+                    note_healed(c, st, key, short, actions, dry)
+                post.append((key, True, sev, short, detail))
+                continue
+        post.append((key, False, sev, short, detail))
+    results = post
+
+    fb = int(c["fails_before_alert"])
+    if dry:
+        for key, ok, sev, short, detail in results:
+            print(f"{'OK  ' if ok else 'FAIL'} {key:16} [{sev}] {detail.splitlines()[0] if detail else ''}")
+    for key, ok, sev, short, detail in results:
+        ck = checks.setdefault(key, {"fails": 0, "alerted": False, "since": None, "last": 0, "sev": sev})
+        if ok:
+            if ck["alerted"]:
+                body = (f"RECOVERED: {short}\nkey: {key}\nfailing since: {ck.get('since')}\n"
+                        f"recovered at: {ts()}\n\n{detail}")
+                if not dry:
+                    st.setdefault("sent", {}).pop(key, None)
+                    deliver(c, "info", f"recovered: {short}", body, key=key,
+                            recovered=True, recovered_from=ck.get("sev") or sev)
+                log(f"recovered {key}")
+            clear_heal(st, key)
+            checks[key] = {"fails": 0, "alerted": False, "since": None, "last": 0, "sev": sev}
+            continue
+        ck["fails"] += 1
+        ck["sev"] = sev
+        if ck["fails"] == 1:
+            ck["since"] = ts()
+        # Hold the alert while a healer still has attempts left.
+        rec = (st.get("heals") or {}).get(key) or {}
+        healer = healer_for(c, key)
+        max_a = int(c.get("heal_max_attempts", 3))
+        still_healing = bool(healer) and int(rec.get("attempts") or 0) < max_a
+        if ck["fails"] < fb or still_healing:
+            log(f"fail {key} {ck['fails']}/{fb}" + (f" (heal {rec.get('attempts', 0)}/{max_a})" if healer else ""))
+            continue
+        remind = c["remind_urgent_sec"] if sev == "urgent" else c["remind_warn_sec"]
+        if ck["alerted"] and time.time() - ck["last"] < remind:
+            continue
+        heal_note = ""
+        if healer:
+            heal_note = (f"\nself-heal: {rec.get('attempts', 0)}/{max_a} attempts, last ok={rec.get('ok')} "
+                         f"at {rec.get('at')}\n  " + "\n  ".join(rec.get("actions") or []))
+        elif healer_for(c, key) is None:
+            heal_note = "\nself-heal: no safe healer for this check (not retried)."
+        body = (f"{'STILL FAILING' if ck['alerted'] else 'ALERT'}: {short}\nkey: {key}\nseverity: {sev}\n"
+                f"failing since: {ck['since']} ({ck['fails']} consecutive checks, every 2 min)\n"
+                f"detected by: {c['device']} at {ts()}{heal_note}\n\n{detail}")
+        if dry:
+            chans = route_channels(sev)
+            print(f"DRY would alert via {chans}: {sev} {short}\n{body}\n")
+        elif alert(c, st, key, sev, short + (" (still)" if ck["alerted"] else ""), body):
+            ck["alerted"], ck["last"] = True, time.time()
+    if not dry:
+        flush(c, quiet=True)
+        save_state(st)
+
+
+def run_boot(c: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    up = uptime_sec()
+    if up > 15 * 60:   # unit (re)started long after boot: just arm, no email
+        MARKER.unlink(missing_ok=True)
+        log(f"boot unit armed at uptime {int(up)}s; no notice")
+        return
+    st = load_state()
+    la = st.get("last_alive")
+    clean = MARKER.exists()
+    mk = MARKER.read_text().strip() if clean else ""
+    MARKER.unlink(missing_ok=True)
+    boot_at = datetime.fromtimestamp(time.time() - up, ET)
+    lines = [f"{c['device']} booted at {ts(boot_at)} (uptime {int(up)} s at send).",
+             f"last tentalert check before boot: {ts(datetime.fromtimestamp(la, ET)) if la else 'unknown'}",
+             f"previous shutdown: {'clean (' + mk + ')' if clean else 'NOT clean - power loss, crash or hard reset'}"]
+    if la:
+        lines.append(f"approx. offline: {int((boot_at.timestamp() - la) // 60)} min")
+    if c.get("health_kind") in ("pi", "smallrig"):
+        lines.append("Controllers boot into their own built-in settings; check that tent loops resumed.")
+    lines.append("\nlocal health now: " + json.dumps(local_health(c), sort_keys=True))
+    if clean:
+        # info only: ntfy, no webhook
+        deliver(c, "info", "booted (clean restart)", "\n".join(lines), key="boot")
+    else:
+        # unexpected reboot cannot be self-healed; this is urgent and may need the responder
+        deliver(c, "urgent", "power restored / unexpected reboot", "\n".join(lines), key="boot-unexpected")
+    st["last_alive"] = time.time()
+    save_state(st)
+
+
+def run_sshd(c: dict) -> None:
+    """Forced-command entry: only health, heal-local, heal-tentalert. JSON on stdout."""
+    raw = (os.environ.get("SSH_ORIGINAL_COMMAND") or "health").strip()
+    cmd = raw.split()[0] if raw else "health"
+    if cmd in ("health", "tentalert"):
+        # "tentalert" can appear if a client tried to run the binary name; treat as health
+        if cmd == "tentalert" and len(raw.split()) > 1 and raw.split()[1] not in ("health",):
+            extra = raw.split()[1]
+            if extra in ("heal-local", "heal-tentalert"):
+                cmd = extra
+            else:
+                print(json.dumps({"ok": False, "error": "forbidden"}))
+                sys.exit(2)
+        else:
+            print(json.dumps(local_health(c)))
+            return
+    if cmd == "heal-local":
+        r = do_heal_local(c)
+        print(json.dumps(r))
+        return
+    if cmd == "heal-tentalert":
+        r = do_heal_tentalert(c)
+        print(json.dumps(r))
+        return
+    print(json.dumps({"ok": False, "error": "forbidden"}))
+    sys.exit(2)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", nargs="?", default="check",
+                    choices=["check", "health", "sshd", "heal-local", "heal-tentalert",
+                             "boot", "shutdown-mark", "send", "flush", "ntfy-test", "status", "dry"])
+    ap.add_argument("--test", action="store_true")
+    ap.add_argument("--test-urgent", action="store_true",
+                    help="POST a test=true urgent payload on the unfixable-urgent webhook path")
+    ap.add_argument("--key"); ap.add_argument("--sev", default="warn", choices=["info", "warn", "urgent"])
+    ap.add_argument("--short", default="alert"); ap.add_argument("--body", default="")
+    a = ap.parse_args()
+    c = cfg()
+    if a.test:
+        try:
+            code = send_webhook(c, make_payload(c, "info", "test", "TEST (ignore)",
+                f"tentalert --test from {c['device']} at {ts()}. Delivery test; no action needed.", test=True))
+            log(f"test webhook HTTP {code}"); print(f"test webhook HTTP {code}"); ok = True
+        except Exception as e:
+            log(f"test webhook failed {type(e).__name__}: {str(e)[:80]}"); print(f"test FAILED: {e}"); ok = False
+        sys.exit(0 if ok else 1)
+    if a.test_urgent:
+        body = (f"TEST (ignore) unfixable-urgent routing from {c['device']} at {ts()}. "
+                f"This is a delivery test of the self-heal-exhausted urgent path; no tent action needed.")
+        try:
+            # Exercise deliver() routing (webhook + would-be ntfy) but force webhook only so
+            # a 3 AM test does not push priority 5 to the phone.
+            ok = deliver(c, "urgent", "TEST (ignore) unfixable urgent", body, key="test-urgent",
+                         test=True, channels=("webhook",))
+            # deliver() logs the HTTP code; also confirm with a direct send if needed
+            print("test-urgent webhook " + ("OK" if ok else "FAILED (see log)"))
+        except Exception as e:
+            print(f"test-urgent FAILED: {e}"); sys.exit(1)
+        sys.exit(0 if ok else 1)
+    if a.cmd == "health":
+        print(json.dumps(local_health(c)))
+    elif a.cmd == "sshd":
+        run_sshd(c)
+    elif a.cmd == "heal-local":
+        print(json.dumps(do_heal_local(c), indent=1))
+    elif a.cmd == "heal-tentalert":
+        print(json.dumps(do_heal_tentalert(c), indent=1))
+    elif a.cmd == "check":
+        run_check(c)
+    elif a.cmd == "dry":
+        run_check(c, dry=True)
+    elif a.cmd == "boot":
+        run_boot(c)
+    elif a.cmd == "shutdown-mark":
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        MARKER.write_text(ts())
+    elif a.cmd == "send":
+        st = load_state()
+        alert(c, st, a.key or a.short, a.sev, a.short, a.body or a.short)
+        save_state(st)
+    elif a.cmd == "flush":
+        print(f"flush: {flush(c)}")
+    elif a.cmd == "ntfy-test":
+        try:
+            msg = "Test push from tentalert on %s at %s. Urgent tent alerts will arrive here." % (c["device"], ts())
+            print("ntfy HTTP %s" % send_ntfy(c, "Tent alerts test", msg, 3))
+        except Exception as e:
+            print(f"ntfy FAILED: {e}"); sys.exit(1)
+    elif a.cmd == "status":
+        st = load_state()
+        q = len(list(QUEUE_DIR.glob('*.json'))) if QUEUE_DIR.exists() else 0
+        print(json.dumps({"checks": st.get("checks"), "heals": st.get("heals"), "queued": q,
+                          "last_alive": st.get("last_alive")}, indent=1, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

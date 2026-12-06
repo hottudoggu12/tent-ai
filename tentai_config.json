@@ -1,0 +1,13 @@
+{
+  "_comment": "4x4 tent AI tunables. Stage selects climate targets only; lights and heater are never written. settle_min is the 15-30 minute exhaust response measured from cloud history. no_dehum relaxes early-flower RH (high 60, cap 65) while port 4 is out for warranty; later flower stays stricter. See STAGE_TARGETS.md.",
+  "stage": "flower_1_4",
+  "settle_min": 20,
+  "cooldown_min": 20,
+  "trend_window_min": 30,
+  "trend_ahead_min": 20,
+  "no_dehum": false,
+  "stage_targets_doc": "STAGE_TARGETS.md",
+  "response_model": "shadow",
+  "dehum_ai": true,
+  "_dehum_note": "dehum_ai: loop may steer ONLY port 4 humidity-high trigger (range stage RH high-5..high, clamp 45-62). Set false to leave the controller Auto trigger alone. Ignored while no_dehum is true."
+}

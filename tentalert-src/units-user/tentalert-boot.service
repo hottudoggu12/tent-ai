@@ -1,0 +1,11 @@
+[Unit]
+Description=tentalert boot / power-restored notice (+ clean-shutdown marker on stop)
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sleep 60
+ExecStart=/usr/bin/python3 %h/.local/bin/tentalert boot
+ExecStop=/usr/bin/python3 %h/.local/bin/tentalert shutdown-mark
+TimeoutStartSec=200
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run tent fallback autopilot every 2 minutes
+# Installed disabled. Enable only to start log-only (or later live) cycles.
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=2min
+AccuracySec=15s
+Persistent=false
+Unit=tentautopilot.service
+
+[Install]
+WantedBy=timers.target

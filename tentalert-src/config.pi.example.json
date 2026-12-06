@@ -1,0 +1,99 @@
+{
+  "device": "pi",
+  "health_kind": "pi",
+  "peers": [
+    {
+      "name": "smallrig",
+      "ping": [
+        "growrig.example.lan",
+        "growrig-ts.example.lan"
+      ],
+      "ssh": [
+        "growuser@growrig.example.lan",
+        "growuser@growrig-ts.example.lan"
+      ],
+      "health_short": "small rig tent loops unhealthy"
+    },
+    {
+      "name": "mainrig",
+      "ping": [
+        "mainrig-ts.example.lan",
+        "mainrig.example.lan",
+        "mainrig-ts2.example.lan"
+      ],
+      "ssh": [
+        "mainuser@mainrig-ts.example.lan",
+        "mainuser@mainrig.example.lan"
+      ],
+      "ssh_optional": true
+    }
+  ],
+  "ha": {
+    "urls": [
+      "http://ha.example.lan",
+      "http://ha-ts.example.lan"
+    ],
+    "token_file": "~/.config/tent/ha_token.txt",
+    "cycle_entity": "input_datetime.tentai_last_cycle",
+    "heartbeat_2x2": "sensor.tent2x2_ai_heartbeat",
+    "loop_stale_sec": 900,
+    "tents": {
+      "4x4": {
+        "temp": "sensor.grow_controller_4x4_probe_sensor_probe_temperature",
+        "rh": "sensor.grow_controller_4x4_probe_sensor_probe_humidity",
+        "temp_lo": 69.0,
+        "temp_hi": 82.0,
+        "rh_lo": 35.0,
+        "rh_hi": 70.0,
+        "stale_sec": 900
+      },
+      "2x2": {
+        "temp": "sensor.tent_2x2_temperature",
+        "rh": "sensor.tent_2x2_humidity",
+        "temp_offset_f": -1.5,
+        "temp_lo": 64.0,
+        "temp_hi": 82.0,
+        "rh_lo": 35.0,
+        "rh_hi": 75.0,
+        "stale_sec": 900
+      }
+    },
+    "soil_dry_pct": 25,
+    "soil_recover_pct": 30,
+    "soil_arm_pct": 8,
+    "soil_arm_checks": 3,
+    "soil_batt_lo": 20,
+    "soil_batt_recover": 25,
+    "soil_stale_sec": 7200,
+    "soil_probes": [
+      {
+        "id": "1",
+        "plant": "Plant A",
+        "tent": "4x4",
+        "name": "Soil Probe 1 (4x4 Plant A)",
+        "moisture": "sensor.soil_probe_1_soil_moisture",
+        "temperature": "sensor.soil_probe_1_temperature",
+        "battery": "sensor.soil_probe_1_battery"
+      },
+      {
+        "id": "2",
+        "plant": "Plant B",
+        "tent": "2x2",
+        "name": "Soil Probe 2 (2x2 Plant B)",
+        "moisture": "sensor.soil_probe_2_soil_moisture",
+        "temperature": "sensor.soil_probe_2_temperature",
+        "battery": "sensor.soil_probe_2_battery"
+      },
+      {
+        "id": "3",
+        "plant": "Plant C",
+        "tent": "2x2",
+        "name": "Soil Probe 3 (2x2 Plant C)",
+        "moisture": "sensor.soil_probe_3_soil_moisture",
+        "temperature": "sensor.soil_probe_3_temperature",
+        "battery": "sensor.soil_probe_3_battery"
+      }
+    ]
+  },
+  "ntfy_topic": "YOUR_NTFY_TOPIC"
+}

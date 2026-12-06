@@ -1,0 +1,16 @@
+[Unit]
+Description=Tent 2x2 AC Infinity Controller 69 BLE to MQTT (read-only)
+After=bluetooth.service network-online.target
+Wants=bluetooth.service network-online.target
+
+[Service]
+Type=simple
+User=piuser
+ExecStartPre=-+/usr/sbin/rfkill unblock bluetooth
+ExecStart=/home/piuser/tent2x2/venv/bin/python /home/piuser/tent2x2/tent2x2_ble.py
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

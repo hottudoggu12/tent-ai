@@ -1,0 +1,16 @@
+[Unit]
+Description=tentalert boot / power-restored notice (+ clean-shutdown marker on stop)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+[Service]
+User=piuser
+Group=piuser
+Environment=HOME=/home/piuser
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sleep 60
+ExecStart=/usr/bin/python3 /home/piuser/.local/bin/tentalert boot
+ExecStop=/usr/bin/python3 /home/piuser/.local/bin/tentalert shutdown-mark
+TimeoutStartSec=200
+[Install]
+WantedBy=multi-user.target

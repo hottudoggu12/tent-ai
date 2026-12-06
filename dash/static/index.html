@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TENT // DASH</title>
+  <link rel="icon" href="/static/icon.png" type="image/png" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="bg" aria-hidden="true">
+    <div class="bg-grid"></div>
+    <div class="bg-hex"></div>
+    <div class="bg-vignette"></div>
+    <div class="scanlines"></div>
+  </div>
+
+  <header class="top">
+    <div class="brand">
+      <img class="logo" src="/static/icon.png" alt="" />
+      <div>
+        <div class="wordmark">TENT<span class="slash">//</span>DASH</div>
+        <div class="sub">4x4 FLOWER · 2x2 VEG · SOIL · FAILOVER</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav"></nav>
+    <div class="pills" id="pills">
+      <div class="pill" id="pill-loop" title="Small rig tent loops">
+        <span class="dot"></span><span class="lab">LOOP</span><span class="val" id="loop-val">—</span>
+      </div>
+      <div class="pill" id="pill-stepin" title="Main rig step-in backup">
+        <span class="dot"></span><span class="lab">STEP-IN</span><span class="val" id="stepin-val">—</span>
+      </div>
+      <div class="pill" id="pill-pi" title="Pi autopilot">
+        <span class="dot"></span><span class="lab">PI</span><span class="val" id="pi-val">—</span>
+      </div>
+      <div class="pill" id="pill-ha" title="Home Assistant">
+        <span class="dot"></span><span class="lab">HA</span><span class="val" id="ha-val">—</span>
+      </div>
+      <div class="pill clock-pill">
+        <span class="lab">EST</span><span class="val" id="clock-val">—</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div id="view-now">
+      <section class="card tent-card t4-card">
+        <div class="card-head">
+          <h2 id="t4-title">4x4</h2>
+          <div class="meta" id="t4-meta">—</div>
+        </div>
+        <div class="gauges">
+          <div class="gauge" id="g-t4-temp"></div>
+          <div class="gauge" id="g-t4-rh"></div>
+          <div class="gauge" id="g-t4-vpd"></div>
+        </div>
+        <div class="stats" id="t4-stats"></div>
+        <div class="spark-row">
+          <div class="spark-box"><div class="spark-lab">TEMP °F</div><canvas class="spark" id="spark-t4-temp" width="280" height="64"></canvas></div>
+          <div class="spark-box"><div class="spark-lab">RH %</div><canvas class="spark" id="spark-t4-rh" width="280" height="64"></canvas></div>
+        </div>
+        <div class="note" id="t4-note"></div>
+      </section>
+
+      <section class="card tent-card t2-card">
+        <div class="card-head">
+          <h2 id="t2-title">2x2</h2>
+          <div class="meta" id="t2-meta">—</div>
+        </div>
+        <div class="gauges">
+          <div class="gauge" id="g-t2-temp"></div>
+          <div class="gauge" id="g-t2-rh"></div>
+          <div class="gauge" id="g-t2-vpd"></div>
+        </div>
+        <div class="stats" id="t2-stats"></div>
+        <div class="spark-row">
+          <div class="spark-box"><div class="spark-lab">TEMP °F</div><canvas class="spark" id="spark-t2-temp" width="280" height="64"></canvas></div>
+          <div class="spark-box"><div class="spark-lab">RH %</div><canvas class="spark" id="spark-t2-rh" width="280" height="64"></canvas></div>
+        </div>
+        <div class="note" id="t2-note"></div>
+      </section>
+
+      <div class="soil-row">
+        <section class="card soil-card">
+          <div class="card-head"><h2>SOIL 1</h2><div class="meta">4x4 FLOWER</div></div>
+          <div class="soil-top">
+            <div class="gauge" id="g-s1-m"></div>
+            <div class="soil-meta" id="s1-meta"></div>
+          </div>
+          <div class="plant">PLANT A</div>
+        </section>
+        <section class="card soil-card">
+          <div class="card-head"><h2>SOIL 2</h2><div class="meta">2x2 CLONE</div></div>
+          <div class="soil-top">
+            <div class="gauge" id="g-s2-m"></div>
+            <div class="soil-meta" id="s2-meta"></div>
+          </div>
+          <div class="plant">PLANT B</div>
+        </section>
+        <section class="card soil-card">
+          <div class="card-head"><h2>SOIL 3</h2><div class="meta">2x2 CLONE</div></div>
+          <div class="soil-top">
+            <div class="gauge" id="g-s3-m"></div>
+            <div class="soil-meta" id="s3-meta"></div>
+          </div>
+          <div class="plant">PLANT C</div>
+        </section>
+      </div>
+    </div>
+
+    <div id="view-aux"></div>
+  </main>
+
+  <footer>
+    <span id="foot-left">tent-dash · 5s poll · read-only live view · LAN growrig.example.lan:8787 · Tailscale growrig-ts.example.lan:8787</span>
+    <span id="foot-right"></span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

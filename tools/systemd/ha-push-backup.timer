@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily full Home Assistant backup to tentai-pi at 2:15 AM Eastern
+
+[Timer]
+OnCalendar=*-*-* 02:15:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

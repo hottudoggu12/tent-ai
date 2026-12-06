@@ -1,0 +1,104 @@
+{
+  "_comment": "Single place to tune the 2x2 tent AI. Temps in F, RH in %, VPD in kPa. Lights are on from lights_on_hour to lights_off_hour. Named-stage targets are in STAGE_TARGETS.md. This tent stays a permanent veg/mother/starting tent and always uses these tuned bands (RH 62-70, hard cap 70, mist stop 69, early stop 66, pulse ceiling 66, VPD 0.9-1.1). Mist stop and pulse ceiling were raised 2026-12-04 so the loop can actually drive toward VPD 1.0 (old mist stop 65 / ceiling 61 stopped pulses too early). Hard cap 70 and urgent 72 are unchanged. No flip, flower, or harvest proposals. Humidifier stays in manual mode; safe_target stays 50.",
+  "lights_on_hour": 5,
+  "lights_off_hour": 23,
+  "temp_day": [
+    75,
+    80
+  ],
+  "temp_night": [
+    70,
+    74
+  ],
+  "rh": [
+    62,
+    70
+  ],
+  "vpd": [
+    0.9,
+    1.1
+  ],
+  "deadband": {
+    "temp": 0.3,
+    "rh": 1.0,
+    "vpd": 0.03
+  },
+  "level_min": 0,
+  "level_max": 10,
+  "step": 1,
+  "cooldown_min": 20,
+  "max_changes_per_hour": 3,
+  "reversal_min": 30,
+  "flip_quiet_min": 20,
+  "stale_min": 10,
+  "up_floor_margin": 0.7,
+  "down_rh_cap": 70,
+  "exhaust_floor": 1,
+  "exhaust_floor_rh_release": 55,
+  "watch_cold_f": 68,
+  "watch_hot_f": 82,
+  "watch_cold_level": 2,
+  "watch_hot_level": 8,
+  "max_push_per_hour": 3,
+  "max_push_both_tents_per_hour": 5,
+  "pause_after_failed_writes": 2,
+  "humidifier": {
+    "_comment": "Vivosun AeroStream H05. HA number.aerostream_h05_mist_level is raw hmdf.manu.lv (0-100): off=0, app 1=35, 2=50, 3=70, 4=85, 5=100. The target humidity setting does nothing in manual mode and does not hold a target in auto mode either (tested 2026-11-29). Level 1 (35) is the only on step: PULSE 35 for pulse_s seconds (default 20, max 25), then write 0 in the same cycle. After any pulse, wait at least pulse_settle_min minutes AND pulse_settle_updates tent RH sensor updates before another pulse. No pulse if RH rose rise_block_per_cycle or more since the last cycle, if RH is at/above up_rh_ceiling (pulse_near_stop_margin below mist_stop), or during lights off. No misting at/above mist_stop 69; early stop 66 still cuts leftover mist; pulse ceiling (up_rh_ceiling) is 66. Hard cap 70; urgent 72. These stops were raised 2026-12-04 (mist_stop/down_rh_floor 65->69, up_rh_ceiling 61->66, early stop 62->66) so RH can climb toward ~67% (VPD ~1.0 at typical corrected 75.5F). Hard cap 70 and urgent 72 were not changed. safe_target 50 is the unused legacy auto target; --safe itself writes lv 0 and leaves/returns to manual. If the process dies mid-pulse, ExecStopPost --safe and the timer guard must set mist to 0. The cloud water % (sensor.aerostream_h05_water_level) is untrusted and is not used for mist blocking or alerts; only the humidifier entity water_warning flag is. water_low_pct is unused (kept for undo). rise_slope_block_15m: a 15m RH rise at or below this (default 0) no longer blocks pulses; set 1.5 on 2026-12-02 because tiny +0.2% drifts blocked most pulses and VPD sat at 1.4-1.5. pulse_s raised 20->25 (max) same day. pulse_s and pulse_s_max raised 25->45 on 2026-12-02 18:50 because 25s pulses every ~10m left RH stuck at 50-52. 2026-12-04 19:20: max_changes_per_hour 5->12 (each pulse is 2 writes; cap 5 blocked pulses while VPD sat 1.3-1.4 vs 0.9-1.1). Stops/caps unchanged.",
+    "enabled": true,
+    "steps": [
+      0,
+      35
+    ],
+    "cooldown_min": 8,
+    "max_changes_per_hour": 12,
+    "reversal_min": 30,
+    "flip_quiet_min": 20,
+    "up_rh_ceiling": 66,
+    "down_rh_floor": 69,
+    "rh_urgent": 72,
+    "urgent_cooldown_min": 30,
+    "water_low_pct": 15,
+    "stale_drop_min": 30,
+    "stale_drop_to": 0,
+    "pause_after_failed_writes": 2,
+    "off_rh_day": 70,
+    "off_rh_night": 70,
+    "safe_mode": "auto",
+    "safe_target": 50,
+    "heartbeat_entity": "sensor.tent2x2_ai_heartbeat",
+    "max_level": 35,
+    "step_size": "app levels",
+    "stop_rh_margin": 3,
+    "rise_block_per_5min": 3,
+    "mist_stop_rh": 69,
+    "app_level_lv": {
+      "0": 0,
+      "1": 35,
+      "2": 50,
+      "3": 70,
+      "4": 85,
+      "5": 100
+    },
+    "pulse_s": 45,
+    "pulse_s_max": 45,
+    "pulse_settle_min": 3,
+    "pulse_settle_updates": 2,
+    "rise_block_per_cycle": 3,
+    "pulse_near_stop_margin": 3,
+    "rise_slope_block_15m": 1.5
+  },
+  "stage": "veg",
+  "settle_min": 20,
+  "trend_window_min": 30,
+  "trend_ahead_min": 20,
+  "safe_idle_level": 2,
+  "stage_targets_doc": "STAGE_TARGETS.md",
+  "permanent_veg": true,
+  "response_model": "shadow",
+  "sensor_offsets": {
+    "_comment": "Added to the raw AC Infinity tent probe before 2x2 rules and MPC. Ingest and the 1-minute sampler always store raw HA values. The humidifier probe is recorded raw and is never used for control. tent_temp_f -1.5 F deployed 2026-11-29 after VPD-gun comparison (gun air about 70.7 F vs tent sensor about 72.2-73.0 F). tent_rh stays 0.0. Corrected VPD is recomputed from the corrected temperature and RH with Magnus-Tetens; raw VPD is the HA tent VPD entity.",
+    "tent_temp_f": -1.5,
+    "tent_rh": 0.0,
+    "deployed_at": "2026-11-29T10:47:00-05:00"
+  }
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Run tent watchdog every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Persistent=false
+Unit=tentwatch.service
+
+[Install]
+WantedBy=timers.target

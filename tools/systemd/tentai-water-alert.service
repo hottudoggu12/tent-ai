@@ -1,0 +1,8 @@
+[Unit]
+Description=Tent AI soil watering alerts (read-only ntfy)
+After=network-online.target
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 %h/tentai/tools/water_alert.py check
+TimeoutStartSec=60

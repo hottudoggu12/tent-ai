@@ -1,0 +1,10 @@
+[Unit]
+Description=Push ~/tentai to tentai-pi and snapshot
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=%h/tentai/tools/push-to-pi.sh
+TimeoutStartSec=1800

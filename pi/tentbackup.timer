@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly TentAI backup at 3 AM Eastern
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+RandomizedDelaySec=3m
+AccuracySec=1m
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=tentalert peer watchdog check (cross-device mesh)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+[Service]
+User=piuser
+Group=piuser
+Environment=HOME=/home/piuser
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 /home/piuser/.local/bin/tentalert check
+TimeoutStartSec=170

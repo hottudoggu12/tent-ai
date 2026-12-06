@@ -1,0 +1,18 @@
+[Unit]
+Description=Tent fallback autopilot on tentai-pi (dry-run / log-only unless env flipped)
+After=network-online.target tailscaled.service tentwatch.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=piuser
+Group=piuser
+Nice=10
+Environment=HOME=/home/piuser
+EnvironmentFile=-/etc/tentai-pi/autopilot.env
+WorkingDirectory=/var/lib/tentai-pi
+ExecStart=/home/piuser/tent2x2/venv/bin/python /usr/local/lib/tentai-pi/autopilot.py --once
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

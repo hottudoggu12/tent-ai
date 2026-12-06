@@ -1,0 +1,10 @@
+[Unit]
+Description=Create a full Home Assistant backup and copy it to tentai-pi
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=%h/ha-standby/bin/push-ha-backup.sh
+TimeoutStartSec=3600
