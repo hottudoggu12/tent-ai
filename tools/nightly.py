@@ -56,7 +56,8 @@ WEEKLY_KEEP = 8
 TESTS = [
     "test_rules.py", "test_stage_io.py", "test_response.py",
     "test_tent2x2.py", "test_ingest.py", "test_sample_minute.py", "test_build_full.py",
-    "test_watering_log.py", "test_dehum.py",
+    "test_watering_log.py", "test_dehum.py", "test_ctrl2x2.py",
+    "test_water_alert.py", "test_tentalert_soil.py",
 ]
 
 

@@ -61,6 +61,11 @@ check("exhaust floor blocks 1->0 at RH 58 (release 58, ctrlfix)", T.check_limit(
 check("exhaust floor still allows 2->1 at RH 62", T.check_limit("down", R(68, 62, 0.9, setting=2), st, C)[0] == 1)
 check("exhaust floor releases when RH below 58", T.check_limit("down", R(74, 57, 1.3, setting=1), st, C)[0] == 0)
 check("exhaust floor never blocks up from 0", T.check_limit("up", R(80, 62, 1.0, setting=0), st, C)[0] == 1)
+# 2026-12-09 18:00 tune: watch release_rh (66) is honored by the exhaust-floor guard
+check("floor guard honors watch release_rh 66 at RH 65", T.check_limit("down", dict(R(76, 65, 1.1, setting=1), floor_release=True, release_rh=66.0), copy.deepcopy(st), C)[0] == 0)
+check("floor guard still blocks at RH 66 with release_rh 66", T.check_limit("down", dict(R(76, 66, 1.05, setting=1), floor_release=True, release_rh=66.0), copy.deepcopy(st), C)[0] is None)
+check("cycle release without release_rh still needs RH < 64", T.check_limit("down", dict(R(76, 65, 1.1, setting=1), floor_release=True), copy.deepcopy(st), C)[0] is None)
+check("release_rh ignored without floor_release", T.check_limit("down", dict(R(76, 62, 1.2, setting=1), release_rh=66.0), copy.deepcopy(st), C)[0] is None)
 check("at min 0 blocks down", T.check_limit("down", R(74, 52, 1.34, setting=0), st, C)[0] is None)
 check("fan can go 8 -> 9 (8 is not a cap)", T.check_limit("up", R(85, 52, 1.34, setting=8), dict(st), C)[0] == 9)
 check("at max 10 blocks up", T.check_limit("up", R(85, 52, 1.34, setting=10), dict(st), C)[0] is None)
@@ -599,5 +604,131 @@ _hc = C_LIVE["humidifier"]
 check("adaptive pulse: 45 s at RH 58, 25 s at RH 63, 10 s at RH 65.5", CX.pulse_len(58, None, _hc, 66) == 45 and CX.pulse_len(63, None, _hc, 66) == 25 and CX.pulse_len(65.5, None, _hc, 66) == 10)
 _rd = R(77, 60, 1.25, hour=22, minute=40, hum=("manual", 0, 60))
 check("no pulse in the last 30 min before lights-off", not T.may_pulse(_rd, {}, {}, C)[0])
+
+# 2026-12-07 floor release (Owner approved): fan at floor 1 drops to 0 when smoothed RH < 64
+_now2 = R(77, 60, 1.2, setting=1)["now"]
+_dance = [{"ts": (_now2 - timedelta(minutes=40)).isoformat(), "dir": "down", "from": 1, "to": 0},
+          {"ts": (_now2 - timedelta(minutes=12)).isoformat(), "dir": "up", "from": 0, "to": 1}]
+_st_rel = {"hist": _dance, "last_change": _dance[-1]["ts"]}
+_r_rel = dict(R(77, 60, 1.2, setting=1), floor_release=True)
+check("floor release: 1->0 at RH 60 twelve min after a floor return (skips cooldown/reversal)",
+      T.check_limit("down", _r_rel, dict(_st_rel), C)[0] == 0)
+check("without release flag the same 1->0 waits", T.check_limit("down", R(77, 60, 1.2, setting=1), dict(_st_rel), C)[0] is None)
+_r_rel65 = dict(R(77, 65, 1.0, setting=1), floor_release=True)
+check("floor release never drops below floor at RH 65", T.check_limit("down", _r_rel65, dict(_st_rel), C)[0] is None)
+_recent = _dance + [{"ts": (_now2 - timedelta(minutes=1.5)).isoformat(), "dir": "up", "from": 0, "to": 1}]
+check("floor release waits min_gap (2m since 2026-12-08 15:16) after last fan change",
+      T.check_limit("down", _r_rel, {"hist": _recent, "last_change": _recent[-1]["ts"]}, C)[0] is None)
+_many = []
+for k in range(11):
+    _many.append({"ts": (_now2 - timedelta(minutes=55 - 5 * k)).isoformat(), "dir": "down" if k % 2 == 0 else "up",
+                  "from": 1 if k % 2 == 0 else 0, "to": 0 if k % 2 == 0 else 1})
+check("floor release blocked when dance hourly cap leaves no room for the return",
+      T.check_limit("down", _r_rel, {"hist": _many, "last_change": _many[-1]["ts"]}, C)[0] is None)
+_r_fr = dict(R(77, 68.5, 0.95, setting=0), floor_return=True)
+check("floor return 0->1 allowed despite many dance steps (own cap 12)",
+      T.check_limit("up", _r_fr, {"hist": _many[:6], "last_change": _many[5]["ts"]}, C)[0] == 1)
+check("floor return threshold stays 68", float(C["floor_return"]["rh"]) == 68 and float(C["floor_return"]["watch_rh"]) == 68)
+
+# 2026-12-08 15:16 tune: release watch chained after a floor return in the same cycle
+_fr = dict(C["floor_release"])
+check("chain config: on, min gap 2, budget 4.3", _fr.get("chain_after_return") is True and float(_fr["min_gap_min"]) == 2.0 and float(_fr["chain_budget_min"]) == 4.3)
+_st0 = _now2
+_w = T.chain_window(_fr, _st0, _st0 + timedelta(seconds=40), 30)
+check("chain window: return at +40s -> wake at +1:40, end at +4:18", _w is not None and _w[0] == _st0 + timedelta(seconds=100) and _w[1] == _st0 + timedelta(minutes=4.3))
+check("chain window: late return (+2:00) leaves no room -> None", T.chain_window(_fr, _st0, _st0 + timedelta(minutes=2), 30) is None)
+check("chain window: off when chain_after_return false", T.chain_window(dict(_fr, chain_after_return=False), _st0, _st0, 30) is None)
+check("chain window: off when watch false", T.chain_window(dict(_fr, watch=False), _st0, _st0, 30) is None)
+check("chain budget stays under the 5-min timer", float(_fr["chain_budget_min"]) < 4.6)
+_r_gap = dict(R(77, 62, 1.15, setting=1), floor_release=True)
+_ret = [{"ts": (_now2 - timedelta(minutes=2.1)).isoformat(), "dir": "up", "from": 0, "to": 1}]
+check("chained release allowed 2.1m after the return at RH 62", T.check_limit("down", _r_gap, {"hist": _dance + _ret, "last_change": _ret[-1]["ts"]}, C)[0] == 0)
+
+# 2026-12-09 tune: release may undo a floor return made inside the light-flip quiet window
+_rq = dict(R(73, 58, 1.1, setting=1, hour=5, minute=5), floor_release=True)
+_qn = _rq["now"]
+_qret = [{"ts": (_qn - timedelta(minutes=40)).isoformat(), "dir": "down", "from": 1, "to": 0},
+         {"ts": (_qn - timedelta(minutes=19)).isoformat(), "dir": "up", "from": 0, "to": 1}]
+check("flip quiet: release undoes a floor return made inside the quiet window",
+      T.check_limit("down", _rq, {"hist": _qret, "last_change": _qret[-1]["ts"]}, C)[0] == 0)
+_qold = [{"ts": (_qn - timedelta(minutes=50)).isoformat(), "dir": "down", "from": 1, "to": 0},
+         {"ts": (_qn - timedelta(minutes=30)).isoformat(), "dir": "up", "from": 0, "to": 1}]
+check("flip quiet: return made before the quiet window -> release still blocked",
+      T.check_limit("down", _rq, {"hist": _qold, "last_change": _qold[-1]["ts"]}, C)[0] is None)
+check("flip quiet: no floor_release flag -> blocked",
+      T.check_limit("down", R(73, 58, 1.1, setting=1, hour=5, minute=5), {"hist": _qret, "last_change": _qret[-1]["ts"]}, C)[0] is None)
+_Coff = copy.deepcopy(C); _Coff["floor_release"]["flip_quiet_undo"] = False
+check("flip quiet: switch off -> blocked", T.check_limit("down", _rq, {"hist": _qret, "last_change": _qret[-1]["ts"]}, _Coff)[0] is None)
+_qnon = [{"ts": (_qn - timedelta(minutes=19)).isoformat(), "dir": "up", "from": 1, "to": 2}]
+check("flip quiet: non-dance last change -> other down still blocked",
+      T.check_limit("down", dict(R(73, 58, 1.1, setting=2, hour=5, minute=5), floor_release=True), {"hist": _qnon, "last_change": _qnon[-1]["ts"]}, C)[0] is None)
+check("flip quiet: normal step still blocked at 05:10", T.check_limit("down", R(74, 52, 1.34, setting=4, hour=5, minute=10), {}, C)[0] is None)
+check("flip_quiet_undo on in live config", C_LIVE["floor_release"].get("flip_quiet_undo") is True)
+
+# 2026-12-09 tune: release watch threshold 64 -> 66 (RH kept falling 3-6 pts after a 64 release, bottoming 57-60)
+import ctrl2x2 as _CX66
+check("release watch_rh 66 in live config", float(C_LIVE["floor_release"]["watch_rh"]) == 66.0)
+check("release watch_rh stays 2 under floor return watch", float(C_LIVE["floor_return"]["watch_rh"]) - float(C_LIVE["floor_release"]["watch_rh"]) >= 2)
+check("live config releases at median 65.5", _CX66.watch_should_release([68, 65.5, 65], C_LIVE)[0] is True)
+check("live config holds at median 66.5", _CX66.watch_should_release([68, 66.5, 66], C_LIVE)[0] is False)
+check("cycle release rh stays 64", float(C_LIVE["floor_release"]["rh"]) == 64.0)
+
+# 2026-12-09 12:18 tune: release watch uses watch_rh for the release check and keeps watching while blocked
+import time as _tm
+_saved = (T.L.ha_get, T.apply_level, T.verify_level, T.save_state, T.log_decision, T.check_limit, T.live)
+_rhs = iter([65.5, 65.2, 65.0, 64.8, 64.6, 64.4, 64.2, 64.0])
+_writes = []; _calls = {"n": 0}; _logs = []
+def _cl(a, r2, st, c):
+    _calls["n"] += 1
+    _calls["rh_ok"] = r2.get("release_rh")
+    return (None, "blocked: min gap") if _calls["n"] < 2 else (0, "")
+try:
+    T.L.ha_get = lambda path: {"state": str(next(_rhs, 64.0))}
+    T.apply_level = lambda lv, c: _writes.append(lv) or True
+    T.verify_level = lambda lv, *a, **k: True
+    T.save_state = lambda st: None
+    T.log_decision = lambda **kw: None
+    T.check_limit = _cl
+    T.live = lambda m: _logs.append(m)
+    _st = {}
+    _now = datetime.now(TZ)
+    _r = {"lights_on": True, "t": 74.0, "rh_now": None, "period": "day"}
+    _res = T.release_watch(_st, _r, C_LIVE, _now, 1.0, "on", 1, 0.08, 0.1, 5.0)
+finally:
+    (T.L.ha_get, T.apply_level, T.verify_level, T.save_state, T.log_decision, T.check_limit, T.live) = _saved
+check("release watch passes release_rh = watch_rh", _calls.get("rh_ok") == float(C_LIVE["floor_release"]["watch_rh"]))
+check("release watch keeps watching after a block and releases once", _res is True and _writes == [0] and _calls["n"] == 2)
+check("blocked note logged once, no 'next cycle decides'", sum("still watching" in m for m in _logs) == 1 and not any("next cycle decides" in m for m in _logs))
+
+
+# 2026-12-11 tune: chained return watch after a release watch; night release needs time left in the cycle
+_saved2 = (T.L.ha_get, T.apply_level, T.verify_level, T.save_state, T.log_decision, T.check_limit, T.live, T.CX.floor_release)
+def _run_rel(lit, mins_ago, rh_seq):
+    cc = copy.deepcopy(C_LIVE); cc["floor_return"]["watch_poll_s"] = 0.05
+    state = {"lv": 1}; seq = iter(rh_seq); writes = []; logs = []
+    def _ha(path):
+        if path.endswith(T.E["set"]): return {"state": str(state["lv"])}
+        if path.endswith(T.E["mode"]): return {"state": "on"}
+        return {"state": str(next(seq, rh_seq[-1]))}
+    def _ap(lv, c):
+        writes.append(lv); state["lv"] = lv; return True
+    try:
+        T.L.ha_get = _ha; T.apply_level = _ap; T.verify_level = lambda lv, *a, **k: True
+        T.save_state = lambda st: None; T.log_decision = lambda **kw: None
+        T.check_limit = lambda a, r2, st, c: (0, ""); T.live = lambda m: logs.append(m)
+        T.CX.floor_release = lambda r2, c: (True, "")
+        st = {}; now = datetime.now(TZ); start = now - timedelta(minutes=mins_ago)
+        r = {"lights_on": lit, "t": 66.0 if not lit else 74.0, "rh_now": None, "period": "night" if not lit else "day"}
+        res = T.release_watch(st, r, cc, start, 1.0, "on", 1, 0.05, 0.05, 4.3)
+    finally:
+        (T.L.ha_get, T.apply_level, T.verify_level, T.save_state, T.log_decision, T.check_limit, T.live, T.CX.floor_release) = _saved2
+    return res, writes, logs
+check("return_after_release on in live config", C_LIVE["floor_release"].get("return_after_release") is True)
+_res, _w, _lg = _run_rel(False, 3.9, [65.0, 64.8, 64.6, 64.5, 64.4])
+check("night release skipped with <1.5 min of cycle left", _w == [] and any("night release skipped" in m for m in _lg))
+_res, _w, _lg = _run_rel(False, 4.3 - 0.4, [65.0]) if False else _run_rel(False, 2.0, [65.0, 64.8, 64.6, 67.5, 69.0, 70.0, 70.5, 71.0])
+check("night release then chained return in the same cycle", _res is True and _w == [0, 1] and any("chained return watch" in m for m in _lg))
+_res, _w, _lg = _run_rel(True, 4.1, [65.0, 64.8, 64.6, 64.5])
+check("day release not gated by time left", _w[:1] == [0])
 
 print("ALL PASS" if ok == 0 else f"{ok} FAILED"); sys.exit(1 if ok else 0)

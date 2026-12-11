@@ -1,0 +1,70 @@
+{
+  "schema": "tentai.stage_state.v1",
+  "updated_at": "2026-12-11T00:00:00-05:00",
+  "tents": {
+    "4x4": {
+      "id": "4x4",
+      "stage": "flower_5_7",
+      "label": "Flower weeks 5-7",
+      "started_on": "2026-12-08",
+      "started_on_source": "user",
+      "days_in_stage": 3,
+      "planned_days": 21,
+      "next_stage": "ripen",
+      "permanent_veg": false,
+      "climate": {
+        "temp_day": [
+          74,
+          78
+        ],
+        "temp_night": [
+          66,
+          70
+        ],
+        "rh": [
+          52,
+          56
+        ],
+        "vpd": [
+          1.3,
+          1.4
+        ],
+        "rh_cap": 59.0
+      },
+      "photoperiod_note": "12/12 (17:00-05:00) in flower. Photoperiod is documented only; port 1 is never written.",
+      "proposal": null
+    },
+    "2x2": {
+      "id": "2x2",
+      "stage": "veg",
+      "label": "Veg / mother (permanent)",
+      "started_on": null,
+      "started_on_source": "unknown",
+      "days_in_stage": null,
+      "planned_days": null,
+      "next_stage": null,
+      "permanent_veg": true,
+      "climate": {
+        "temp_day": [
+          75,
+          80
+        ],
+        "temp_night": [
+          70,
+          74
+        ],
+        "rh": [
+          62,
+          70
+        ],
+        "vpd": [
+          0.9,
+          1.1
+        ],
+        "rh_cap": 70.0
+      },
+      "photoperiod_note": "18/6 (05:00-23:00). This tent stays veg; stage and lights are never flipped from this machine.",
+      "proposal": null
+    }
+  }
+}

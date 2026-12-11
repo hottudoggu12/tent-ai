@@ -72,3 +72,7 @@ Early-flower RH around 60–62% is at the top of the book's 50–60% moderate gr
 ## Dehumidifier trigger (added 2026-12-04)
 
 With `no_dehum` false the loop steers only the port 4 controller humidity-high trigger, between (stage RH high - 5) and the stage RH high, clamped 45-62 (flower_5_7 at RH 52-56: trigger 51-56). Live flower_1_4 RH high is 65, so the trigger clamps to 60-62. It never changes port 4 mode or the enable switch. Kill switch: `"dehum_ai": false` in `tentai_config.json`. Decisions: `decisions_dehum.csv`. See DEVLOG 2026-12-04 14:08.
+
+## Night dehumidifier as heat (2026-12-08, flower_5_7 and later)
+
+With the lights OFF (4x4: 05:00-17:00) in `flower_5_7`, `ripen` and `flush`, the dehumidifier (port 4) is the primary heat source and the heater (port 3) is backup only. Settings live under `night_dehu` in `tentai_config.json` (`enabled false` switches it off). The loop still writes only the port 4 humidity-high trigger (down by 2 toward 48 while the tent is under the top of the night band minus 1F and RH is at least 47; never under 46, so RH is not dried below about 45) and, once the stage is approved, lowers the port 3 Target once to 68F (previous value is restored when the rule is switched off). Inactive in `flower_1_4`. Tests: `test_dehum.py`.

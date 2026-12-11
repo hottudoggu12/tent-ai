@@ -136,6 +136,111 @@ note, _ = run(reading(trigger=58, rh=47, vpd=1.4, t=75, day=True))
 check("late flower recenters trigger into 51-56", len(posts) == 1 and posts[0][1]["value"] == 56, (posts, note))
 L.apply_stage("flower_1_4")
 
+# ---- 2026-12-08 night dehumidifier-as-heat (flower_5_7 and later, lights off); heater is backup only
+ND = D.nd_cfg({})
+check("night rule defaults: enabled, floor 45, heat trigger 48, step 2, heater 68F, cold 64F",
+      ND["enabled"] and ND["rh_floor"] == 45 and ND["heat_trigger"] == 48 and ND["step"] == 2 and ND["heater_target_f"] == 68 and ND["backup_cold_f"] == 64)
+check("night rule applies to flower_5_7/ripen/flush, not flower_1_4/veg",
+      all(D.nd_stage_ok(x, ND) for x in ("flower_5_7", "ripen", "flush")) and not any(D.nd_stage_ok(x, ND) for x in ("flower_1_4", "veg", "transition")))
+check("night rule off when disabled", not D.nd_stage_ok("flower_5_7", D.nd_cfg({"night_dehu": {"enabled": False}})))
+check("night floor trigger is rh_floor+1 (46), never under the 45 clamp", D.nd_floor_trigger(ND) == 46 and D.nd_floor_trigger({"rh_floor": 30}) == D.ABS_MIN)
+nr = lambda t=68.0, rh=53.0, day=False: {"t": t, "rh": rh, "lights_on": day}
+check("heat call at night when under band top and RH above floor", D.night_heat_target(nr(), ND, (66, 70))[0] == 48)
+check("no heat call with lights on", D.night_heat_target(nr(day=True), ND, (66, 70))[0] is None)
+check("no heat call within 1F of night band top (never push temp above the band)", D.night_heat_target(nr(t=69.0), ND, (66, 70))[0] is None and D.night_heat_target(nr(t=68.9), ND, (66, 70))[0] == 48)
+check("no heat call when RH is within 2 of the 45 floor", D.night_heat_target(nr(rh=46.9), ND, (66, 70))[0] is None and D.night_heat_target(nr(rh=47.0), ND, (66, 70))[0] == 48)
+check("heat trigger can never be configured under the floor trigger", D.night_heat_target(nr(), D.nd_cfg({"night_dehu": {"heat_trigger": 30}}), (66, 70))[0] == 46)
+check("backup cold floor = safer of 64F and band low - 2 (66 -> 64, 70 -> 68)", D.backup_cold_floor(ND, (66, 70)) == 64 and D.backup_cold_floor(ND, (70, 72)) == 68 and D.backup_cold_floor(ND, (64, 68)) == 64)
+check("plan: step override moves by 2, still clamped", D.plan(54, 48, 46, 56, 2) == (52, "down", "") and D.plan(47, 48, 46, 56, 2)[0] == 48 and D.plan(54, 48, 46, 56)[0] == 53)
+
+L.apply_stage("flower_5_7")
+check("flower_5_7 night band is 66-70", tuple(L.TARGETS["night"]["temp"]) == (66, 70), L.TARGETS["night"])
+cfgs.pop("night_dehu", None)
+note, st = run(reading(trigger=56, rh=57, vpd=1.35, t=68.0, day=False))
+check("night + flower_5_7: trigger steps DOWN by 2 toward the stage floor 53 (single trigger write)", len(posts) == 1 and posts[0][1]["value"] == 54 and posts[0][1]["entity_id"] == L.DEHUM_TRIGGER, (posts, note))
+note, _ = run(reading(trigger=54, rh=57, vpd=1.35, t=68.0, day=False), st)
+check("next heat step is rate limited by the 20m cooldown", not posts and "interval" in note, note)
+note, _ = run(reading(trigger=53, rh=57, vpd=1.35, t=68.0, day=False))
+check("at the heat trigger (stage floor 52 + 1 = 53): hold", not posts, note)
+note, _ = run(reading(trigger=48, rh=53, vpd=1.35, t=69.5, day=False))
+check("temp near band top: heat call drops, trigger goes UP toward normal", len(posts) == 1 and posts[0][1]["value"] > 48, (posts, note))
+note, _ = run(reading(trigger=48, rh=46.0, vpd=1.35, t=68.0, day=False))
+check("RH near the 45 floor: no further dehumidifying (trigger steps up, never down)", all(p[1]["value"] > 48 for p in posts), (posts, note))
+for rh_ in (50.0, 46.5, 44.0):
+    note, _ = run(reading(trigger=47, rh=rh_, vpd=1.35, t=68.0, day=False))
+    check(f"RH {rh_}: trigger never written below 46", all(p[1]["value"] >= 46 for p in posts), (posts, note))
+note, _ = run(reading(trigger=48, rh=53, vpd=1.35, t=68.0, day=True))
+check("lights on (day): trigger below the normal range recenters up to 51, no heat mode", len(posts) == 1 and posts[0][1]["value"] == 51, (posts, note))
+note, _ = run(reading(trigger=48, rh=53, vpd=1.35, t=68.0, day=False), apply=False)
+check("not the active writer: no writes", not posts)
+note, _ = run(reading(trigger=54, rh=53, vpd=1.35, t=68.0, day=False, mode="On"))
+check("port 4 not in Auto: still hands off", not posts)
+cfgs["night_dehu"] = {"enabled": False}
+note, _ = run(reading(trigger=54, rh=53, vpd=1.35, t=68.0, day=False))
+check("rule disabled: normal night trigger only (54 stays in 51-56, holds or moves by 1 only)", all(abs(p[1]["value"] - 54) == 1 for p in posts) and all(p[1]["value"] >= 51 for p in posts), (posts, note))
+cfgs.pop("night_dehu", None)
+L.apply_stage("flower_1_4")
+note, _ = run(reading(trigger=52, rh=52, vpd=1.3, t=71.0, day=False))
+check("flower_1_4 night: rule inactive, trigger held at its normal night target", not posts and "night heat inactive" in note, (posts, note))
+note, _ = run(reading(trigger=48, rh=52, vpd=1.3, t=71.0, day=False))
+check("flower_1_4 night: a low trigger is recentered up into the normal 50-55 range, never lowered", len(posts) == 1 and posts[0][1]["value"] == 50, (posts, note))
+
+# heater backup role (port 3): only after the stage is flower_5_7+, only lowers the target, restores when off
+HT = L.HEATER_TARGET
+def hstates(target=70.0, mode="Auto", auto="Target", tgt_on="on"):
+    return {HT: {"state": str(target)}, L.HEATER_MODE_ENT["mode"]: {"state": mode}, L.HEATER_MODE_ENT["auto_mode"]: {"state": auto},
+            L.HEATER_MODE_ENT["target_on"]: {"state": tgt_on}}
+def hrun(stage, states, st=None, apply=True, paused=False, t=68.0, day=False, heater_on=False, now_=None):
+    posts.clear(); st = {} if st is None else st
+    L.apply_stage(stage)
+    r = reading(t=t, day=day); r["heater"] = {"on": heater_on, "power": 0.0}
+    n = now_ or r["now"]
+    return L.control_heater_backup(st, states, r, n, apply, paused), st
+note, st = hrun("flower_1_4", hstates())
+check("flower_1_4: heater target never touched (rule inactive until stage changes)", not posts, note)
+note, st = hrun("flower_5_7", hstates(70.0))
+check("flower_5_7: heater target 70 -> 68 with ONE write to port 3 target only",
+      len(posts) == 1 and posts[0][1] == {"entity_id": HT, "value": 68} and posts[0][0] == "/api/services/number/set_value", (posts, note))
+check("previous heater target remembered for restore", st["night_dehu"]["prev"] == 70.0 and st["night_dehu"]["wrote"] == 68)
+note, st = hrun("flower_5_7", hstates(68.0), st)
+check("heater already at 68: hold", not posts, note)
+note, _ = hrun("flower_5_7", hstates(66.0))
+check("heater target already lower than 68 (set by hand): never raised", not posts, note)
+note, _ = hrun("flower_5_7", hstates(70.0), apply=False)
+check("heater not written when not the active writer", not posts)
+note, _ = hrun("flower_5_7", hstates(70.0), paused=True)
+check("heater not written while paused", not posts)
+for kw in ({"mode": "On"}, {"auto": "Timer"}, {"tgt_on": "off"}):
+    note, _ = hrun("flower_5_7", hstates(70.0, **kw))
+    check(f"heater hands off when {kw}", not posts, note)
+note, _ = hrun("flower_5_7", hstates(70.0), st=dict(st, night_dehu={"prev": 70.0, "wrote": 68, "ts": datetime.now(L.TZ).isoformat()}))
+check("heater write rate limited to one per 30m", not posts, note)
+old = dict(st["night_dehu"], ts=(datetime.now(L.TZ) - timedelta(hours=2)).isoformat())
+note, st3 = hrun("flower_1_4", hstates(68.0), st=dict(st, night_dehu=old))
+check("stage back to flower_1_4 restores heater to the remembered 70 (only because 68 is still our value)", len(posts) == 1 and posts[0][1]["value"] == 70 and "night_dehu" not in st3, (posts, note))
+note, st3 = hrun("flower_1_4", hstates(67.0), st=dict(st, night_dehu=old))
+check("heater changed by hand since: no restore, forgotten", not posts and "night_dehu" not in st3, note)
+cfgs["night_dehu"] = {"enabled": False}
+note, st3 = hrun("flower_5_7", hstates(70.0))
+check("rule disabled: heater not lowered", not posts, note)
+cfgs.pop("night_dehu", None)
+lines = []
+L.live = lambda m: lines.append(m)
+note, _ = hrun("flower_5_7", hstates(68.0), t=63.0, heater_on=False)
+check("below the cold backup floor (64F) with heater idle: loud NIGHT HEAT line", any("below the backup floor" in m for m in lines), lines)
+lines.clear(); note, _ = hrun("flower_5_7", hstates(68.0), t=63.0, heater_on=True)
+check("heater running below floor: no alarm", not any("below the backup floor" in m for m in lines), lines)
+L.live = lambda m: None
+for bad in (50, 61, 73, 100):
+    try:
+        L.apply_heater_target(bad); check(f"apply_heater_target rejects {bad}", False)
+    except AssertionError:
+        check(f"apply_heater_target rejects {bad}", True)
+posts.clear(); L.apply_heater_target(68)
+check("apply_heater_target writes only port 3 Target temperature", posts == [("/api/services/number/set_value", {"entity_id": "number.grow_controller_4x4_port_3_target_temperature", "value": 68})], posts)
+check("generic path still forbids ports 1,3,4,6 and CONTROL is still ports 2,5", L.FORBIDDEN_PORTS == {1, 3, 4, 6} and set(L.CONTROL) == {2, 5})
+L.apply_stage("flower_1_4")
+
 # ---- data path: sampler + full table carry trigger and AI decisions
 ent = S.ENT
 check("sampler reads trigger + enable + auto mode", all(k in S.COLS for k in ("t4_dehumidifier_hi_trigger", "t4_dehumidifier_trigger_enabled", "t4_dehumidifier_auto_mode", "t4_ai_dehum_action")))
@@ -157,5 +262,20 @@ check("full table joins AI trigger decision within window", rows_[0].get("ai_deh
 check("full table has trigger columns", all(c in B.COLS_4X4_FULL for c in ("dehum_hi_trigger", "dehum_trigger_enabled", "dehum_auto_mode", "ai_dehum_trigger_target")))
 check("sampler map carries trigger into full table", B.SAMPLE_4X4.get("t4_dehumidifier_hi_trigger") == "dehum_hi_trigger")
 
+# ---- 2026-12-08 09:25 tune: VPD-low tighten skipped when RH is within 2 of the stage RH low
+tg, why = D.desired(rd(t=66, rh=52.3, vpd=1.03, day=False), {}, 56, 52, 1.3, 1.4, (66, 70))
+check("night flower_5_7 RH 52.3 VPD low: no tighten, trigger 53", tg == 53, (tg, why))
+tg, why = D.desired(rd(t=66, rh=55, vpd=1.15, day=False), {}, 56, 52, 1.3, 1.4, (66, 70))
+check("night flower_5_7 RH 55 VPD low: still tightens to 52", tg == 52, (tg, why))
 print("ALL PASS" if fails == 0 else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
+
+# ---- 2026-12-08 tune: night heat floor follows the stage RH low (flower_5_7 52-56)
+L.apply_stage("flower_5_7")
+cfgs.pop("night_dehu", None)
+note, st = run(reading(trigger=48, rh=47.4, vpd=1.27, t=68.9, day=False))
+check("night flower_5_7 RH 47 (under 52 low): no heat call, trigger not stepped lower", all(p_[1]["value"] > 48 for p_ in posts), (posts, note))
+note, st = run(reading(trigger=56, rh=53, vpd=1.3, t=68.0, day=False))
+check("night flower_5_7 RH 53 (< floor 52 + 2): no step down under 53", all(p_[1]["value"] >= 53 for p_ in posts), (posts, note))
+note, st = run(reading(trigger=58, rh=55, vpd=1.3, t=67.0, day=False))
+check("night flower_5_7 RH 55: heat call still allowed but floored at trigger 53+", all(p_[1]["value"] >= 53 for p_ in posts), (posts, note))

@@ -4,10 +4,12 @@
 Read-only to Home Assistant. Never writes devices, ports, or HA state,
 and never prints the HA token.
 
-Sends one ntfy push per pot when moisture crosses that pot's water-now
-threshold, a reminder at most every 6 hours if it stays dry, and one
-'sensor offline' note if a probe is stale or unavailable. A watering
-spike or a climb to recover_pct clears the dry alert.
+Sends one urgent ntfy push (prio 5, phone buzz) per pot when moisture
+crosses that pot's water-now threshold, a reminder at most every 6 hours
+if it stays dry, a quiet ntfy banner (prio 2, no buzz) if a probe is
+unavailable for 30+ minutes or fully stale, and a quiet banner if a
+reading is stuck while other pots dry back. Recoveries are log only.
+A watering spike or a climb to recover_pct clears the dry alert.
 
 Config: ~/tentai/water_alert_config.json  (or $WATER_ALERT_CONFIG)
 State:  ~/.local/state/tentai/water_alert.json
@@ -45,12 +47,19 @@ DEFAULTS = {
     "ntfy_server": "https://ntfy.sh",
     "ntfy_topic": "",
     "stale_sec": 7200,
+    "unavail_sec": 1800,
     "remind_sec": 6 * 3600,
     "spike_pct": 8,
     "spike_window_min": 45,
     "arm_pct": 8,
     "arm_checks": 3,
-    "history_keep_min": 180,
+    "dry_confirm_checks": 2,
+    "dry_prio": 5,
+    "offline_prio": 2,
+    "history_keep_min": 2880,
+    "stuck_hours": 48,
+    "stuck_range_pct": 2.5,
+    "stuck_remind_sec": 12 * 3600,
     "stage_water_now_delta": {
         "veg": 0,
         "flower_1_4": 0,
@@ -331,9 +340,25 @@ def detect_spike(hist: list, now_ts: float, moisture: float, spike_pct: float,
     return (moisture - floor) >= spike_pct
 
 
+def _entity_bad(reading: dict | None) -> bool:
+    if not reading:
+        return True
+    st = reading.get("state")
+    return st in (None, "unavailable", "unknown", "no response")
+
+
+def _fresh_age(reading: dict | None) -> float | None:
+    """Age in seconds of a still-valid (not unavailable) entity reading."""
+    if not reading or _entity_bad(reading):
+        return None
+    age = reading.get("age_sec")
+    return float(age) if age is not None else 0.0
+
+
 def evaluate_probe(c: dict, probe: dict, rec: dict, moist_reading: dict,
                    temp_v, batt_v, now: datetime, stage: str | None,
-                   stage_label: str | None) -> list[dict]:
+                   stage_label: str | None, temp_reading: dict | None = None,
+                   batt_reading: dict | None = None) -> list[dict]:
     """Return 0 or 1 actions. Updates rec in place."""
     actions: list[dict] = []
     now_ts = now.timestamp()
@@ -341,23 +366,57 @@ def evaluate_probe(c: dict, probe: dict, rec: dict, moist_reading: dict,
     tent = probe.get("tent") or ""
     where = f"{plant} ({tent})" if tent else plant
     stale_sec = int(c.get("stale_sec", 7200))
+    unavail_sec = int(c.get("unavail_sec", 1800))
     arm_pct = float(c.get("arm_pct", 8))
     arm_n = int(c.get("arm_checks", 3))
+    confirm_n = int(c.get("dry_confirm_checks", 2))
+    dry_prio = int(c.get("dry_prio", 5))
+    offline_prio = int(c.get("offline_prio", 2))
     water, recover = effective_thresholds(c, probe, stage)
     rec.setdefault("armed", False)
     rec.setdefault("arm_hits", 0)
+    rec.setdefault("dry_hits", 0)
     rec.setdefault("dry_alerted", False)
     rec.setdefault("offline_alerted", False)
+    rec.setdefault("stuck_alerted", False)
     rec.setdefault("history", [])
 
-    if moist_reading["available"] and moist_reading["moisture"] is not None:
+    ages = [a for a in (_fresh_age(moist_reading), _fresh_age(temp_reading), _fresh_age(batt_reading)) if a is not None]
+    newest_age = min(ages) if ages else None
+    probe_reports_fresh = newest_age is not None and newest_age <= stale_sec
+    moist_unavail = _entity_bad(moist_reading)
+    moist_usable = (
+        moist_reading.get("moisture") is not None
+        and not moist_unavail
+        and (moist_reading.get("age_sec") is None or moist_reading["age_sec"] <= stale_sec)
+    )
+
+    def offline_action(missed_for: float, state) -> dict:
+        age_h = hours_phrase(missed_for)
+        last_m = rec.get("last_moisture")
+        last_s = f" Last moisture was {last_m:.1f}%." if last_m is not None else ""
+        body = (
+            f"{where}: no valid soil moisture for {age_h} "
+            f"(state={state}). "
+            f"Watering alerts paused until the probe comes back.{last_s}"
+        )
+        return {
+            "kind": "offline",
+            "title": f"Soil probe offline: {where}",
+            "body": body,
+            "prio": offline_prio,
+        }
+
+    if moist_usable:
         rec["last_seen_ts"] = now_ts
+        rec["last_report_ts"] = now_ts
         rec["last_moisture"] = moist_reading["moisture"]
         rec.pop("first_miss_ts", None)
+        rec.pop("first_unavail_ts", None)
         rec["history"] = trim_history(
             list(rec.get("history") or []) + [[now_ts, moist_reading["moisture"]]],
             now_ts,
-            int(c.get("history_keep_min", 180)),
+            int(c.get("history_keep_min", 2880)),
         )
         # Spike / recover reset before deciding on a dry alert
         if detect_spike(
@@ -369,11 +428,13 @@ def evaluate_probe(c: dict, probe: dict, rec: dict, moist_reading: dict,
             if rec.get("dry_alerted"):
                 log(f"{where}: watering spike to {moist_reading['moisture']:.1f}%, clearing dry alert")
             rec["dry_alerted"] = False
+            rec["dry_hits"] = 0
             rec["last_reset"] = "spike"
         elif moist_reading["moisture"] >= recover:
             if rec.get("dry_alerted"):
                 log(f"{where}: moisture {moist_reading['moisture']:.1f}% reached recover {recover:.0f}%")
             rec["dry_alerted"] = False
+            rec["dry_hits"] = 0
             rec["last_reset"] = "recover"
 
         if rec.get("offline_alerted"):
@@ -388,10 +449,13 @@ def evaluate_probe(c: dict, probe: dict, rec: dict, moist_reading: dict,
                     log(f"{where}: armed at {moist_reading['moisture']:.1f}%")
             else:
                 rec["arm_hits"] = 0
-        # Dry alert only when armed
+        # Dry alert only when armed, after confirm_n consecutive dry checks
         if rec.get("armed") and moist_reading["moisture"] <= water:
-            due = (not rec.get("dry_alerted")) or (
-                now_ts - float(rec.get("last_alert_ts") or 0) >= float(c.get("remind_sec", 21600))
+            rec["dry_hits"] = int(rec.get("dry_hits") or 0) + 1
+            due = rec["dry_hits"] >= confirm_n and (
+                (not rec.get("dry_alerted")) or (
+                    now_ts - float(rec.get("last_alert_ts") or 0) >= float(c.get("remind_sec", 21600))
+                )
             )
             if due:
                 kind = "water_remind" if rec.get("dry_alerted") else "water"
@@ -412,14 +476,84 @@ def evaluate_probe(c: dict, probe: dict, rec: dict, moist_reading: dict,
                     f"{watered_phrase(rec, tent, now).capitalize()}.{extra_s}{stage_s} "
                     f"Read-only alert; nothing was changed on the tent."
                 )
-                actions.append({"kind": kind, "title": title, "body": body, "prio": 4})
+                actions.append({"kind": kind, "title": title, "body": body, "prio": dry_prio})
                 rec["dry_alerted"] = True
                 rec["last_alert_ts"] = now_ts
                 rec["last_alert_kind"] = kind
+        else:
+            rec["dry_hits"] = 0
+
+        # Stuck reading: almost no dryback over stuck_hours, well above water_now
+        stuck_hours = float(c.get("stuck_hours", 48))
+        stuck_range = float(c.get("stuck_range_pct", 2.5))
+        stuck_remind = float(c.get("stuck_remind_sec", 12 * 3600))
+        hist = rec.get("history") or []
+        if (
+            rec.get("armed")
+            and not rec.get("dry_alerted")
+            and len(hist) >= 8
+        ):
+            span = float(hist[-1][0]) - float(hist[0][0])
+            vals = [float(v) for _, v in hist]
+            spread = max(vals) - min(vals)
+            if span >= stuck_hours * 3600 * 0.75 and spread <= stuck_range and moist_reading["moisture"] > water + 5:
+                due = (not rec.get("stuck_alerted")) or (
+                    now_ts - float(rec.get("last_stuck_ts") or 0) >= stuck_remind
+                )
+                if due:
+                    body = (
+                        f"{where}: soil moisture has stayed near {moist_reading['moisture']:.1f}% "
+                        f"for {hours_phrase(span)} (range {spread:.1f} points, water-now is {water:.0f}%). "
+                        f"The probe may be unseated, in a wet pocket, or not tracking dryback. "
+                        f"Please check and reseat it. Quiet banner only; nothing was changed on the tent."
+                    )
+                    actions.append({
+                        "kind": "stuck",
+                        "title": f"Soil probe stuck: {where}",
+                        "body": body,
+                        "prio": offline_prio,
+                    })
+                    rec["stuck_alerted"] = True
+                    rec["last_stuck_ts"] = now_ts
+            elif rec.get("stuck_alerted") and spread > stuck_range:
+                log(f"{where}: probe reading moving again (range {spread:.1f}%), clearing stuck note")
+                rec["stuck_alerted"] = False
         return actions
 
-    # Unavailable / stale
-    if rec.get("last_seen_ts") is not None:
+    # Moisture unusable: explicit unavailable vs all-sensors stale
+    if moist_unavail:
+        if rec.get("first_unavail_ts") is None:
+            age = moist_reading.get("age_sec")
+            lu = moist_reading.get("last_updated")
+            if age is not None:
+                rec["first_unavail_ts"] = now_ts - float(age)
+            elif lu is not None and hasattr(lu, "timestamp"):
+                rec["first_unavail_ts"] = lu.timestamp()
+            else:
+                rec["first_unavail_ts"] = now_ts
+        missed_for = now_ts - float(rec["first_unavail_ts"])
+        if missed_for >= unavail_sec:
+            if not rec.get("offline_alerted"):
+                actions.append(offline_action(missed_for, moist_reading.get("state")))
+                rec["offline_alerted"] = True
+                rec["last_offline_ts"] = now_ts
+            elif now_ts - float(rec.get("last_offline_ts") or 0) >= float(c.get("stuck_remind_sec", 12 * 3600)):
+                actions.append(offline_action(missed_for, moist_reading.get("state")))
+                rec["last_offline_ts"] = now_ts
+        return actions
+
+    rec.pop("first_unavail_ts", None)
+    if probe_reports_fresh:
+        rec["last_report_ts"] = now_ts
+        # Probe is still talking (temp or battery); moisture is just a slow numeric update.
+        return actions
+
+    # No fresh reports from any sensor
+    if newest_age is not None:
+        missed_for = newest_age
+    elif rec.get("last_report_ts") is not None:
+        missed_for = now_ts - float(rec["last_report_ts"])
+    elif rec.get("last_seen_ts") is not None:
         missed_for = now_ts - float(rec["last_seen_ts"])
     else:
         rec.setdefault("first_miss_ts", now_ts)
@@ -427,23 +561,75 @@ def evaluate_probe(c: dict, probe: dict, rec: dict, moist_reading: dict,
     if missed_for <= stale_sec:
         return actions
     if not rec.get("offline_alerted"):
-        age_h = hours_phrase(missed_for)
-        last_m = rec.get("last_moisture")
-        last_s = f" Last moisture was {last_m:.1f}%." if last_m is not None else ""
-        body = (
-            f"{where}: no valid soil moisture for {age_h} "
-            f"(state={moist_reading.get('state')}). "
-            f"Watering alerts paused until the probe comes back.{last_s}"
-        )
-        actions.append({
-            "kind": "offline",
-            "title": f"Soil probe offline: {where}",
-            "body": body,
-            "prio": 4,
-        })
+        actions.append(offline_action(missed_for, moist_reading.get("state")))
         rec["offline_alerted"] = True
         rec["last_offline_ts"] = now_ts
+    elif now_ts - float(rec.get("last_offline_ts") or 0) >= float(c.get("stuck_remind_sec", 12 * 3600)):
+        actions.append(offline_action(missed_for, moist_reading.get("state")))
+        rec["last_offline_ts"] = now_ts
     return actions
+
+
+
+
+def backfill_history(c: dict, token: str | None, probe: dict, rec: dict, now_ts: float) -> None:
+    """Seed probe history from HA (read-only) when local history is shorter than stuck_hours."""
+    if not token:
+        return
+    hours = float(c.get("stuck_hours", 48))
+    hist = list(rec.get("history") or [])
+    if hist and now_ts - float(hist[0][0]) >= hours * 3600 * 0.75:
+        return
+    mid = probe.get("moisture") or ""
+    if not mid:
+        return
+    try:
+        from datetime import datetime, timedelta, timezone
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=hours)
+        start_s = start.isoformat().replace("+00:00", "Z")
+        end_s = end.isoformat().replace("+00:00", "Z")
+        q = f"filter_entity_id={mid}&end_time={end_s}&significant_changes_only=false"
+        data = None
+        last = None
+        for base in c.get("ha_urls") or []:
+            url = f"{str(base).rstrip('/')}/api/history/period/{start_s}?{q}"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "Authorization": "Bearer " + token,
+                        "Content-Type": "application/json",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    data = json.loads(r.read().decode())
+                    break
+            except Exception as e:
+                last = type(e).__name__
+                continue
+        if not data:
+            if last:
+                log(f"history backfill {mid} failed ({last})")
+            return
+        series = data[0] if data else []
+        pts = []
+        for rec_e in series:
+            st = rec_e.get("state")
+            v = num(st)
+            if v is None:
+                continue
+            lu = parse_ts(rec_e.get("last_changed") or rec_e.get("last_updated"))
+            if lu is None:
+                continue
+            pts.append([lu.timestamp(), v])
+        if not pts:
+            return
+        merged = pts + hist
+        merged.sort(key=lambda x: x[0])
+        rec["history"] = trim_history(merged, now_ts, int(c.get("history_keep_min", 2880)))
+    except Exception as e:
+        log(f"history backfill skipped ({type(e).__name__})")
 
 
 def collect(c: dict, st: dict, token: str | None, *, now: datetime | None = None,
@@ -459,13 +645,17 @@ def collect(c: dict, st: dict, token: str | None, *, now: datetime | None = None
             continue
         rec = st.setdefault("probes", {}).setdefault(pid, {})
         tent = probe.get("tent") or ""
+        if token and not (c.get("_no_backfill")):
+            backfill_history(c, token, probe, rec, (now or now_et()).timestamp())
         stage_info = stages.get(tent) or {}
         mid = probe.get("moisture") or ""
         M = get(c, mid) if mid else None
         T = get(c, probe["temperature"]) if probe.get("temperature") else None
         B = get(c, probe["battery"]) if probe.get("battery") else None
-        moist = reading_from_entity(M, now, int(c.get("stale_sec", 7200)))
-        # If last_updated is missing, use "now" as seen only when the state is valid
+        stale_sec = int(c.get("stale_sec", 7200))
+        moist = reading_from_entity(M, now, stale_sec)
+        temp_reading = reading_from_entity(T, now, stale_sec) if T else None
+        batt_reading = reading_from_entity(B, now, stale_sec) if B else None
         actions = evaluate_probe(
             c, probe, rec, moist,
             num(T.get("state")) if T else None,
@@ -473,6 +663,8 @@ def collect(c: dict, st: dict, token: str | None, *, now: datetime | None = None
             now,
             stage_info.get("stage"),
             stage_info.get("label"),
+            temp_reading=temp_reading,
+            batt_reading=batt_reading,
         )
         for a in actions:
             a["id"] = pid
@@ -503,6 +695,8 @@ def format_status(c: dict, st: dict) -> str:
             flags.append("dry-alerted")
         if rec.get("offline_alerted"):
             flags.append("offline")
+        if rec.get("stuck_alerted"):
+            flags.append("stuck")
         lines.append(
             f"  {plant} ({tent}): {mv_s}  water_now={water} recover={recover}  "
             + ", ".join(flags)
@@ -510,6 +704,31 @@ def format_status(c: dict, st: dict) -> str:
     if not (st.get("probes") or {}):
         lines.append("  (no probe state yet)")
     return "\n".join(lines)
+
+
+
+def webhook_soil(c: dict, action: dict) -> None:
+    """Notify the tentalert webhook only (no second ntfy) for an urgent dry plant."""
+    try:
+        from importlib.machinery import SourceFileLoader
+        ta_path = HOME / ".local/bin/tentalert"
+        if not ta_path.exists():
+            ta_path = DIR / "tentalert-src/tentalert"
+        if not ta_path.exists():
+            return
+        ta = SourceFileLoader("tentalert_for_soil", str(ta_path)).load_module()
+        cfg = ta.cfg()
+        pid = action.get("id") or "pot"
+        ta.deliver(
+            cfg,
+            "urgent",
+            action["title"],
+            action["body"],
+            key=f"soil-{pid}-water",
+            channels=("webhook",),
+        )
+    except Exception as e:
+        log(f"tentalert webhook skip ({type(e).__name__})")
 
 
 def run_check(c: dict, *, dry: bool = False) -> int:
@@ -532,10 +751,14 @@ def run_check(c: dict, *, dry: bool = False) -> int:
     rc = 0
     for a in actions:
         try:
-            tags = "warning" if a["kind"] == "offline" else "droplet"
-            code = send_ntfy(c, a["title"], a["body"], a.get("prio") or 4, tags=tags)
-            log(f"sent ntfy HTTP {code}: {a['kind']} {a['title']}")
+            tags = "droplet" if a["kind"] in ("water", "water_remind") else "warning"
+            default_prio = 5 if a["kind"] in ("water", "water_remind") else 2
+            code = send_ntfy(c, a["title"], a["body"], a.get("prio") or default_prio, tags=tags)
+            log(f"sent ntfy HTTP {code}: {a['kind']} prio={a.get('prio') or default_prio} {a['title']}")
             print(f"sent [{a['kind']}] {a['title']} (HTTP {code})")
+            # First dry alert also goes to the tentalert webhook (Grok), ntfy already sent.
+            if a["kind"] == "water":
+                webhook_soil(c, a)
         except Exception as e:
             rc = 1
             log(f"ntfy failed ({type(e).__name__}): {a['title']}")

@@ -387,6 +387,9 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/status":
                 self._json(snapshot())
                 return
+            if path in ("/api/mode", "/api/m/mode"):
+                self._json(D.mode_status())
+                return
             if path == "/api/decisions":
                 if tent in ("2x2", "t2"):
                     fields, rows = D.read_csv_tail(D.DECISIONS2, n)
@@ -458,7 +461,7 @@ class Handler(SimpleHTTPRequestHandler):
                     except Exception:
                         summ = ""
                     res, code = PH.stepin(body, summ)
-                elif name in ("correct", "pause", "resume"):
+                elif name in ("correct", "pause", "resume", "mode"):
                     res, code = getattr(PH, name)(body)
                 else:
                     res, code = {"ok": False, "error": "not found"}, 404

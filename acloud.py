@@ -55,8 +55,9 @@ class Cloud:
     def settings(self, port):
         return _req("POST", "/api/dev/getdevModeSettingList", {"devId": self.dev_id, "port": port}, token=self.token)["data"]
 
-    def update(self, port, new_values):
-        """Exactly the integration's update_ai_device_control_and_settings()."""
+    def update(self, port, new_values, id_str=None):
+        """Exactly the integration's update_ai_device_control_and_settings(). id_str: optional explicit modeAndSettingIdStr
+        (2026-12-08 dimfix: Schedule mode only applies the level when the ON-level id 18 is added to [16,22,23,40])."""
         existing = _req("POST", "/api/dev/getdevModeSettingList", {"devId": self.dev_id, "port": port}, token=self.token, minver=True)["data"]
         flat = dict(existing.get("devSetting") or {})
         flat.update(existing)
@@ -71,7 +72,7 @@ class Cloud:
                 upd[k] = str(v).lower()
             else:
                 upd[k] = v
-        upd["modeAndSettingIdStr"] = ID_STR.get(upd["atType"], "[16,97,32,98,99]")
+        upd["modeAndSettingIdStr"] = id_str or ID_STR.get(upd["atType"], "[16,97,32,98,99]")
         _req("PUT", "/api/dev/modeAndSetting?" + urllib.parse.urlencode(upd), token=self.token, minver=True)
 
 
@@ -99,14 +100,45 @@ def set_low(port, level):
     return {"ok": ok, "note": "written, readback " + ("ok" if ok else "MISMATCH"), "after": subset(a)}
 
 
+SCHED_LEVEL_ID_STR = "[16,22,23,40,18]"   # schedule ids (mode, start, end, 40) + ON-level id 18
+MIN_LIGHT = 5   # absolute safety floor for the 4x4 light level (of 10); the loop's own floor is 80% of the starting level
+
+
+def set_light(level, floor=None):
+    """2026-12-08 mite treatment: port 1 (grow light) in Schedule mode only: the schedule ON level (onSpead) and nothing else.
+    Never mode, schedule times, triggers or other ports. Returns 'before' so the caller can remember the baseline."""
+    c = Cloud()
+    s = c.settings(1)
+    if s.get("atType") != 7:
+        raise CloudError(f"port 1 not in Schedule (atType {s.get('atType')})")
+    before = int(s.get("onSpead") or 0)
+    lo = MIN_LIGHT if floor is None else max(1, min(int(floor), MIN_LIGHT))   # 2026-12-09 work mode may go to a lower floor (never under 1)
+    if not isinstance(level, int) or not (lo <= level <= 10):
+        raise CloudError(f"light level {level} outside {lo}..10")
+    if before == level:
+        return {"ok": True, "note": "no change", "before": before, "after": subset(s)}
+    # 2026-12-08 18:51 dimfix: with the plain Schedule idStr [16,22,23,40] the level change was silently ignored (onSpead and speak
+    # stayed 10). Adding the ON-mode level id 18 -> "[16,22,23,40,18]" made onSpead 10 -> 9 stick and the light follow (speak 9).
+    c.update(1, {"onSpead": level}, id_str=SCHED_LEVEL_ID_STR)
+    import time; time.sleep(2)
+    a = c.settings(1)
+    ok = (a.get("onSpead") == level and a.get("speak") == level and a.get("atType") == 7
+          and a.get("onSelfSpead") == s.get("onSelfSpead")
+          and a.get("schedStartTime") == s.get("schedStartTime") and a.get("schedEndtTime") == s.get("schedEndtTime")
+          and a.get("devHtf") == s.get("devHtf") and a.get("devHh") == s.get("devHh"))
+    return {"ok": ok, "note": "written, readback " + ("ok" if ok else "MISMATCH"), "before": before, "after": subset(a)}
+
+
 def main(argv):
     try:
         if argv[:1] == ["get"]:
             out = {"ok": True, "settings": subset(Cloud().settings(int(argv[1])))}
         elif argv[:1] == ["set-low"]:
             out = set_low(int(argv[1]), int(argv[2]))
+        elif argv[:1] == ["set-light"]:
+            out = set_light(int(argv[1]), int(argv[2]) if len(argv) > 2 else None)
         else:
-            out = {"ok": False, "error": "usage: get PORT | set-low PORT LEVEL"}
+            out = {"ok": False, "error": "usage: get PORT | set-low PORT LEVEL | set-light LEVEL [FLOOR]"}
     except Exception as e:
         out = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
     print(json.dumps(out))

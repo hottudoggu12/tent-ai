@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.expanduser("~/tentai"))
 import dash_cmd as D
+import loop as L  # 2026-12-08: do_pause/do_resume log via L.live -> L.LIVE (the real live.log); tests redirect it
 
 
 class ParseTests(unittest.TestCase):
@@ -108,8 +109,15 @@ class QueueAndStateTests(unittest.TestCase):
         D.QUEUE = D.DIR / "dash_queue.json"
         D.QUEUE_LOCK = D.DIR / "dash_queue.lock"
         D.CHAT = D.DIR / "chat.csv"
+        # keep test PAUSED/RESUMED lines out of the real live.log (they looked like dashboard pauses)
+        self._orig_live = L.LIVE
+        L.LIVE = str(D.DIR / "live.log")
+        self.addCleanup(self._restore_live)
         # state files
         self._orig_dir = None
+
+    def _restore_live(self):
+        L.LIVE = self._orig_live
 
     def test_enqueue_and_take(self):
         D.enqueue({"cmd": "set_fan", "tent": "2x2", "port": 1, "level": 3, "expires": "2099-01-01T00:00:00-05:00"})
@@ -160,6 +168,11 @@ class QueueAndStateTests(unittest.TestCase):
         D.do_resume("4x4")
         st = D._load_json(D.DIR / "state.json", {})
         self.assertNotIn("paused_until", st)
+        # the PAUSED/RESUMED lines must go to the temp live.log, and L.LIVE must point there during the test
+        self.assertEqual(Path(L.LIVE).resolve().parent, Path(self.tmp.name).resolve())
+        log = (D.DIR / "live.log").read_text()
+        self.assertIn("PAUSED", log)
+        self.assertIn("RESUMED", log)
 
 
     def test_water_chat(self):

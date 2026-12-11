@@ -42,6 +42,8 @@ a{color:var(--ac)}
 <div id="t4" class="card"></div>
 <div id="t2" class="card"></div>
 
+<div id="modes-root"></div>
+
 <div class="card"><h2>Step in</h2>
 <div class="row" style="margin:0 0 8px">Wakes Grok to look at the tents now.</div>
 <button class="big" id="stepbtn">Notify Grok to step in</button></div>
@@ -64,6 +66,7 @@ a{color:var(--ac)}
 <textarea id="note" maxlength="300" placeholder="Optional note: what should Grok look at?"></textarea>
 <div class="b2"><button id="dno">Cancel</button><button id="dyes" class="big" style="min-height:56px">Send</button></div></div></div>
 
+<script src="/static/modes.js"></script>
 <script>
 const $=s=>document.querySelector(s);let tent="both";
 const f=(v,u="")=>v==null?"–":v+u;

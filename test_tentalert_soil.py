@@ -158,14 +158,25 @@ custom_gets({
 out = ta.probe_soil(CFG, st)
 check("fresh temp last_updated keeps probe available", keys(out)["soil1-avail"] is True)
 
-# moisture unavailable, battery still reporting
+# moisture just went unavailable, battery still reporting: do not trip 30-min rule yet
 custom_gets({
-    "moisture": ent("unavailable", updated_age_s=7201),
-    "temperature": ent("unknown", updated_age_s=7201),
+    "moisture": ent("unavailable", updated_age_s=60),
+    "temperature": ent("unknown", updated_age_s=60),
     "battery": ent(90, updated_age_s=15),
 })
-out = ta.probe_soil(CFG, st)
-check("fresh battery report keeps probe available", keys(out)["soil1-avail"] is True)
+out = ta.probe_soil(CFG, {"soil": {}})
+check("brief moisture unavail with fresh battery stays available", keys(out)["soil1-avail"] is True)
+
+# moisture unavailable for 30+ min is a quiet banner even if battery/temp is live
+custom_gets({
+    "moisture": ent("unavailable", updated_age_s=1801),
+    "temperature": ent(72, updated_age_s=15),
+    "battery": ent(90, updated_age_s=15),
+})
+out = ta.probe_soil(CFG, {"soil": {}})
+check("moisture unavail 30+ min fails avail even if temp is fresh", keys(out)["soil1-avail"] is False)
+sevs = {k: sev for k, ok, sev, *_ in out}
+check("unavail uses banner severity", sevs.get("soil1-avail") == "banner")
 
 # all sensors stale by last_reported and last_updated
 custom_gets({
@@ -175,5 +186,15 @@ custom_gets({
 })
 out = ta.probe_soil(CFG, st)
 check("all sensors stale by last_reported fails avail", keys(out)["soil1-avail"] is False)
+
+
+# armed dry reading is urgent (phone), not a warn
+st_u = {"soil": {"1": {"armed": True, "arm_hits": 3, "dry": False, "batt_low": False}}}
+set_gets(20.0)
+out = ta.probe_soil(CFG, st_u)
+sevs = {k: sev for k, ok, sev, *_ in out}
+oks = keys(out)
+check("20% dry is not ok", oks.get("soil1-dry") is False)
+check("dry uses urgent severity", sevs.get("soil1-dry") == "urgent")
 
 raise SystemExit(fails)

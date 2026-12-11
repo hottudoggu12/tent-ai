@@ -1,6 +1,6 @@
 {
   "_comment": "4x4 tent AI tunables. Stage selects climate targets only; lights and heater are never written. settle_min is the 15-30 minute exhaust response measured from cloud history. no_dehum relaxes early-flower RH (high 60, cap 65) while port 4 is out for warranty; later flower stays stricter. See STAGE_TARGETS.md.",
-  "stage": "flower_1_4",
+  "stage": "flower_5_7",
   "settle_min": 20,
   "cooldown_min": 20,
   "trend_window_min": 30,
@@ -9,5 +9,113 @@
   "stage_targets_doc": "STAGE_TARGETS.md",
   "response_model": "shadow",
   "dehum_ai": true,
-  "_dehum_note": "dehum_ai: loop may steer ONLY port 4 humidity-high trigger (range stage RH high-5..high, clamp 45-62). Set false to leave the controller Auto trigger alone. Ignored while no_dehum is true."
+  "_dehum_note": "dehum_ai: loop may steer ONLY port 4 humidity-high trigger (range stage RH high-5..high, clamp 45-62). Set false to leave the controller Auto trigger alone. Ignored while no_dehum is true.",
+  "night_dehu": {
+    "_comment": "2026-12-08 Owner: lights OFF in flower_5_7 and later, the dehumidifier (port 4) is the primary heat source (it dries the air and adds heat); the heater (port 3) is backup only. Loop still writes ONLY the port 4 humidity-high trigger: lights off + temp under night band top - temp_margin + RH >= rh_floor+2 -> trigger steps down by `step` (20m cooldown, 3/h, 30m reversal) to heat_trigger, never under rh_floor+1 (so RH is not dried below ~rh_floor); otherwise back to the normal range. Heater: when the stage is in `stages`, port 3 Target is lowered once to heater_target_f (never raised, previous value restored when this is switched off); loud log line if temp < max(backup_cold_f, night low - cold_margin) with the heater idle. Inactive while stage is flower_1_4. Switch off: enabled false.",
+    "enabled": true,
+    "stages": [
+      "flower_5_7",
+      "ripen",
+      "flush"
+    ],
+    "rh_floor": 45,
+    "heat_trigger": 48,
+    "step": 2,
+    "temp_margin": 1.0,
+    "heater_target_f": 65,
+    "backup_cold_f": 64,
+    "cold_margin": 2
+  },
+  "treatment_override": {
+    "_comment": "2026-12-08 Owner: spider mites in the 4x4 (Athena IPM, 9 days from ~5 AM Dec 10). Temporary, self-expiring climate override: until `expires` the 4x4 targets below replace the flower_5_7 profile everywhere stages.effective_climate() is read (loop, climate_alert.py, dashboard phone page). stage_state.json and the stage are NOT edited; after `expires` (ET) the stage profile applies again on the next read, the canopy floor stops, and the light is restored to its starting level automatically. Heater stays the 65F backup. rh_cap 62 = never let night RH sit over 62 (bud rot). night_dehu_rh_floor 58 (was 55; 2026-12-08 17:40 dumb humidifier set to 55 in the 4x4) = night dehumidifier-as-heat never dries under 58. dehum_trigger_range [58, 61] (was 55-60): the port 4 humidity-high trigger stays inside 58-61 day or night so the dehumidifier does not fight the humidifier; RH cap stays 62. canopy_min = port 5 floor (raised one step per 10 min, never lowered). lights = gradual dimming of port 1 (Schedule ON level, whole steps of 10%): when day temp > hot_above_f for sustain_min with exhaust p2 >= 6, one step down per cooldown (20m), never under min_fraction of the starting level; one step back up when temp <= hot_above_f - cool_margin_f; full level at lights-off and at expiry. spray_spike_grace_min: climate_alert waits this long before reporting a night RH-high-only spike (post-spray). Switch off: enabled false (light is restored on the next cycle). Undo all: restore bak/*.bak-20261208_mites. 2026-12-08 18:20: lights.exhaust_high_at 4 (was 6): dimming may start once exhaust p2 >= 4 and day T > hot_above_f. exhaust_cap_low_rh: lights on, RH < rh_below 55: exhaust p2 is not raised above level 4 unless T >= safety_temp_f 80; if above 4 it is stepped down one per cycle.",
+    "enabled": true,
+    "tent": "4x4",
+    "name": "spider mite treatment (Athena IPM)",
+    "start": "2026-12-08T17:00:00-05:00",
+    "expires": "2026-12-19T17:00:00-05:00",
+    "temp_day": [
+      73,
+      77
+    ],
+    "temp_night": [
+      66,
+      70
+    ],
+    "rh": [
+      55,
+      60
+    ],
+    "rh_cap": 62,
+    "vpd_day": [
+      1.0,
+      1.3
+    ],
+    "vpd_night": [
+      0.9,
+      1.2
+    ],
+    "night_dehu_rh_floor": 58,
+    "canopy_min": 5,
+    "spray_spike_grace_min": 120,
+    "lights": {
+      "enabled": true,
+      "port": 1,
+      "min_fraction": 0.8,
+      "hot_above_f": 77,
+      "cool_margin_f": 2.0,
+      "sustain_min": 10,
+      "step": 1,
+      "exhaust_high_at": 4,
+      "write_disabled": false
+    },
+    "dehum_trigger_range": [
+      58,
+      61
+    ],
+    "exhaust_cap_low_rh": {
+      "level": 4,
+      "rh_below": 55,
+      "safety_temp_f": 80
+    }
+  },
+  "manual_modes": {
+    "_comment": "2026-12-09 Owner: manual tent modes started ONLY from the tent dash buttons (phone page /m and main dash). No dates. One mode at a time (mutually exclusive); state (mode, expiry, saved levels) persists in state.json['manual_mode'] and survives loop restarts; the loop is the only writer. spray (150 min): exhaust p2 pre-positioned at exhaust_min, +1 per 5 min cycle while RH > vent_rh_above (+2 above vent_rh_fast_above, max exhaust_max, no 20 min wait, bypasses flip quiet / cooldown / hourly caps / night over-venting), -1 per step_down_min once RH <= settle_rh_below; dehumidifier trigger pinned at dehum_trigger; climate_alert grace 0, sustain alert_sustain_min, urgent ntfy at RH >= urgent_rh; canopy never lowered. release (75 min): canopy p5 -> canopy_p5, exhaust p2 -> exhaust_p2 (0 = off), exhaust returns at resume_exhaust_level when RH >= resume_exhaust_rh or T >= abort_temp_f, off again at RH <= resume_clear_rh; trigger pinned; urgent ntfy at RH >= urgent_rh; p5 restored to its prior level at the end. work (30 min): port 1 Schedule ON level -> light_level (3 = 30%; floor light_floor 2), exhaust p2 -> exhaust_p2 (0); if RH >= resume_rh or T > resume_temp_f the exhaust comes back (resume_exhaust_level or its prior level, sticky); at the end/cancel the prior light level and prior exhaust level are restored; never turns lights on in the dark (only the Schedule ON level is written). Undo: set enabled false or restore bak/*.bak-20261209_spraywin.",
+    "enabled": true,
+    "request_ttl_min": 10,
+    "spray": {
+      "minutes": 150,
+      "exhaust_min": 3,
+      "exhaust_max": 6,
+      "vent_rh_above": 60,
+      "vent_rh_fast_above": 62,
+      "settle_rh_below": 58,
+      "step_down_min": 10,
+      "dehum_trigger": 58,
+      "urgent_rh": 64,
+      "urgent_remind_min": 20,
+      "alert_sustain_min": 5
+    },
+    "release": {
+      "minutes": 75,
+      "canopy_p5": 0,
+      "exhaust_p2": 0,
+      "resume_exhaust_rh": 62,
+      "resume_clear_rh": 60,
+      "resume_exhaust_level": 1,
+      "abort_temp_f": 80,
+      "dehum_trigger": 58,
+      "urgent_rh": 64,
+      "urgent_remind_min": 20,
+      "alert_sustain_min": 5
+    },
+    "work": {
+      "minutes": 30,
+      "light_level": 3,
+      "light_floor": 2,
+      "exhaust_p2": 0,
+      "resume_rh": 62,
+      "resume_temp_f": 82,
+      "resume_exhaust_level": 4
+    }
+  }
 }

@@ -221,3 +221,69 @@ def over_venting(lights_on: bool, temp_f, heater: dict | None, exhaust=None) -> 
 
 def exhaust_is_high(level) -> bool:
     return level is not None and level >= EXHAUST_HIGH
+
+
+# ---- 2026-12-08 temporary treatment override (spider mites, 4x4). Config only: tentai_config.json["treatment_override"].
+# It never edits stage_state.json or the stage; every reader that wants the EFFECTIVE targets calls effective_climate().
+# After "expires" (ET) the override is ignored on the very next read, so targets fall back to the stage profile.
+def _parse_ts(v):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    if not v:
+        return None
+    d = datetime.fromisoformat(str(v))
+    return d if d.tzinfo else d.replace(tzinfo=ZoneInfo("America/New_York"))
+
+
+OVERRIDES_ENABLED = True   # tests that pin stage bands set this False so the live override cannot leak into them
+
+
+def treatment_override(tent, cfg, now=None):
+    """The active override dict for this tent, or None (disabled, wrong tent, not started, expired, malformed)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    if not OVERRIDES_ENABLED:
+        return None
+    try:
+        ov = (cfg or {}).get("treatment_override")
+        if not isinstance(ov, dict) or not ov.get("enabled") or ov.get("tent", "4x4") != tent:
+            return None
+        now = now or datetime.now(ZoneInfo("America/New_York"))
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=ZoneInfo("America/New_York"))
+        exp = _parse_ts(ov.get("expires"))
+        if exp is None or now >= exp:
+            return None
+        st = _parse_ts(ov.get("start"))
+        if st is not None and now < st:
+            return None
+        for k in ("temp_day", "temp_night", "rh"):
+            b = ov.get(k)
+            if not (isinstance(b, (list, tuple)) and len(b) == 2 and float(b[0]) < float(b[1])):
+                return None
+        return ov
+    except Exception:
+        return None
+
+
+def effective_climate(tent, climate, cfg, now=None):
+    """(climate', override or None). Applies the override on top of a stage climate dict (tuples or lists).
+    Adds vpd_day / vpd_night when the override has them; 'vpd' becomes their union so single-band readers stay valid."""
+    ov = treatment_override(tent, cfg, now)
+    if ov is None:
+        return climate, None
+    out = dict(climate)
+    mk = tuple if isinstance(climate.get("temp_day"), tuple) else list
+    for k in ("temp_day", "temp_night", "rh"):
+        out[k] = mk(ov[k])
+    vd, vn = ov.get("vpd_day"), ov.get("vpd_night")
+    if vd and vn:
+        out["vpd_day"], out["vpd_night"] = mk(vd), mk(vn)
+        out["vpd"] = mk((min(vd[0], vn[0]), max(vd[1], vn[1])))
+    elif ov.get("vpd"):
+        out["vpd"] = mk(ov["vpd"])
+    if ov.get("rh_cap") is not None:
+        out["rh_cap"] = float(ov["rh_cap"])
+    out["treatment_override"] = ov.get("name") or "treatment override"
+    out["treatment_override_expires"] = ov.get("expires")
+    return out, ov

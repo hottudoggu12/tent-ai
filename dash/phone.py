@@ -20,6 +20,21 @@ QUICK = {
 }
 
 
+
+def _soil_water_now(plant):
+    """Per-plant water-now % from water_alert_config.json; flower default 38, veg 50."""
+    try:
+        import json
+        from pathlib import Path
+        cfg = json.loads((APP / "water_alert_config.json").read_text())
+        for p in cfg.get("probes") or []:
+            if p.get("plant") == plant and p.get("water_now_pct") is not None:
+                return float(p["water_now_pct"])
+    except Exception:
+        pass
+    return 38.0 if plant == "Plant A" else 50.0
+
+
 def _f(states, e, nd=None):
     v = (states.get(e) or {}).get("state")
     try:
@@ -31,7 +46,20 @@ def _f(states, e, nd=None):
 
 def _targets(stage_state, tent):
     cl = (((stage_state.get("tents") or {}).get(tent) or {}).get("climate")) or {}
-    return {k: cl.get(k) for k in ("temp_day", "temp_night", "rh", "vpd", "rh_cap")}
+    out = {k: cl.get(k) for k in ("temp_day", "temp_night", "rh", "vpd", "rh_cap")}
+    if tent == "4x4":
+        # 2026-12-08 mite treatment: show the effective targets (self-expiring config override; stage_state is untouched)
+        try:
+            import stages as _stages
+            eff, ov = _stages.effective_climate("4x4", dict(cl), D._load_json(APP / "tentai_config.json", {}))
+            if ov is not None:
+                out = {k: eff.get(k) for k in ("temp_day", "temp_night", "rh", "vpd", "rh_cap")}
+                out["override"] = eff.get("treatment_override")
+                out["override_expires"] = eff.get("treatment_override_expires")
+                out["vpd_day"], out["vpd_night"] = eff.get("vpd_day"), eff.get("vpd_night")
+        except Exception:
+            pass
+    return out
 
 
 def _decision(path, tent):
@@ -114,8 +142,11 @@ def status(snap):
         alerts.append("2x2 humidifier water low")
     for t, d in (("4x4", t4), ("2x2", t2d)):
         for s in d["soil"]:
-            if s["moist"] is not None and s["moist"] < 25:
-                alerts.append(f"{t} soil probe {s['id']} ({s['plant']}) dry: {s['moist']:g}%")
+            thresh = _soil_water_now(s.get("plant"))
+            if s["moist"] is None:
+                alerts.append(f"{t} soil probe {s['id']} ({s['plant']}) unavailable")
+            elif s["moist"] <= thresh:
+                alerts.append(f"{t} soil probe {s['id']} ({s['plant']}) dry: {s['moist']:g}% (water at {thresh:g}%)")
             if s["batt"] is not None and s["batt"] < 20:
                 alerts.append(f"soil probe {s['id']} battery {s['batt']:g}%")
     if not snap.get("ok", True):
@@ -131,7 +162,8 @@ def status(snap):
     last = (C.tail(1) or [None])[0]
     return {"ok": snap.get("ok"), "ts": snap.get("ts"), "t4": t4, "t2": t2d, "alerts": alerts,
             "last_cycle": cyc, "last_cycle_age_min": age, "writer_host": E.get("input_text.tentai_active_host"),
-            "corrections": C.tail(8)[::-1], "stepin_wait_s": stepin_wait(), "last_correction": last}
+            "corrections": C.tail(8)[::-1], "stepin_wait_s": stepin_wait(), "last_correction": last,
+            "mode": D.mode_status()}
 
 
 def stepin_wait():
@@ -176,6 +208,25 @@ def resume(body):
     msg = D.do_resume(tent, "both")
     C.add(tent, "resume", "Resume AI (phone)")
     return {"ok": True, "reply": msg}, 200
+
+
+def mode(body):
+    """body: {action: start|cancel, mode: spray|release|work}. Queues a request for the tent AI loop (the only writer); never writes a device here."""
+    action, m = body.get("action"), body.get("mode")
+    if action not in ("start", "cancel"):
+        return {"ok": False, "error": "unknown action"}, 400
+    if action == "start" and m not in D.MODE_NAMES:
+        return {"ok": False, "error": "unknown mode"}, 400
+    cur = D.mode_status()
+    if action == "start":
+        if cur.get("active"):
+            return {"ok": False, "error": f"{cur['active']['mode']} mode is already {cur['active']['phase']}; cancel it first"}, 409
+        if any(q.get("action") == "start" for q in cur.get("pending") or []):
+            return {"ok": False, "error": "another mode request is already waiting for the loop"}, 409
+    elif not cur.get("active") and not cur.get("pending"):
+        return {"ok": False, "error": "no mode is active"}, 409
+    res = D.request_mode(m, action, source="dash")
+    return {"ok": res.get("ok", False), "reply": res.get("reply"), "id": res.get("id")}, 200
 
 
 def stepin(body, snap_summary=""):

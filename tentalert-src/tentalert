@@ -49,7 +49,7 @@ NIGHTLY_LOG = HOME / "tentai/history/nightly.log"
 NIGHTLY_BAK = HOME / "tentai/history/backups"
 
 DEFAULTS = {
-    "webhook_url": "",
+    "webhook_url": "https://webhook.example/REPLACE_ME",
     "ntfy_server": "https://ntfy.sh", "ntfy_topic": "",
     "dedupe_sec": 1800,           # same key at most once per 30 min
     "fails_before_alert": 3,      # 3 x 2 min ~ 6 min
@@ -176,11 +176,19 @@ def route_channels(sev: str, *, recovered: bool = False, healed: bool = False,
         return list(force)
     if test:
         return ["webhook"]
+    # 2026-12-02 Owner: step-in alerts go to Grok first (webhook); Grok escalates
+    # to the phone only when Owner must act. Urgent unresolved still also pushes.
     if healed:
-        return ["ntfy"]
-    if sev == "urgent" and not recovered:
+        return []  # self-heals: log only
+    if recovered:
+        return []  # recoveries: log only
+    if sev == "urgent":
         return ["webhook", "ntfy"]
-    return ["ntfy"]
+    if sev == "banner":
+        return ["ntfy"]  # quiet phone banner (prio 2), no buzz, no webhook
+    if sev == "warn":
+        return ["webhook"]
+    return []
 
 
 def route_prio(sev: str, push: int | None, *, recovered: bool = False, healed: bool = False) -> int | None:
@@ -192,6 +200,8 @@ def route_prio(sev: str, push: int | None, *, recovered: bool = False, healed: b
         return 5
     if recovered:
         return 3 if sev == "urgent" else 2
+    if sev == "banner":
+        return 2
     if sev == "warn":
         return 3
     return 2
@@ -254,7 +264,7 @@ def flush(c: dict, quiet: bool = False) -> int:
         for n, i in enumerate(sel, 1):
             parts.append(f"===== {n}/{len(sel)}  queued {i['created']}  [{i['sev']}] {i['short']}\n{i['body'].rstrip()}\n")
         # Never flush a warn/info backlog through the webhook (usage). Urgent only.
-        if ch == "webhook" and top != "urgent":
+        if ch == "webhook" and top not in ("urgent", "warn"):
             done_ch[ch] = True
             for i in sel:
                 if "webhook" in i.get("pending", []):
@@ -583,10 +593,13 @@ def probe_ha(c: dict) -> list[tuple[str, bool, str, str, str]]:
 def probe_soil(c: dict, st: dict) -> list[tuple[str, bool, str, str, str]]:
     """Read-only soil probe checks. Alerts go through ntfy like other tent warnings.
 
-    Dry-soil warnings stay silent until a probe has read above the arm threshold
+    Dry-soil alerts stay silent until a probe has read above the arm threshold
     for several checks, so unplanted 0% readings do not fire. Once armed, a drop
-    below soil_dry_pct warns, and hysteresis holds the alert until soil_recover_pct.
-    Battery < soil_batt_lo and no report from any of the probe's sensors for soil_stale_sec also warn (last_reported preferred, else last_updated). No healer.
+    below the per-plant water_now_pct (or soil_dry_pct) is urgent (phone push).
+    Hysteresis holds until recover_pct / soil_recover_pct; recoveries are log only.
+    A moisture entity unavailable/unknown for soil_unavail_sec (default 30 min),
+    or no report from any of the probe's sensors for soil_stale_sec, is a quiet
+    banner (not a buzz). last_reported preferred, else last_updated. No healer.
     """
     ha = c.get("ha") or {}
     probes = ha.get("soil_probes") or []
@@ -599,6 +612,7 @@ def probe_soil(c: dict, st: dict) -> list[tuple[str, bool, str, str, str]]:
     batt_lo = float(ha.get("soil_batt_lo", 20))
     batt_ok = float(ha.get("soil_batt_recover", 25))
     stale = int(ha.get("soil_stale_sec", 7200))
+    unavail_sec = int(ha.get("soil_unavail_sec", 1800))
     soil = st.setdefault("soil", {})
     out: list[tuple[str, bool, str, str, str]] = []
     n = now()
@@ -649,14 +663,25 @@ def probe_soil(c: dict, st: dict) -> list[tuple[str, bool, str, str, str]]:
                     missed_for = time.time() - rec["last_seen"]
                 age = missed_for
                 avail_ok = missed_for <= stale
+        moist_state = (M or {}).get("state") if M else None
+        moist_unavail = M is None or str(moist_state).lower() in ("unavailable", "unknown", "")
+        if moist_unavail:
+            if rec.get("first_moist_unavail") is None:
+                dt = entity_report_dt(M) if M else None
+                rec["first_moist_unavail"] = dt.timestamp() if dt is not None else time.time()
+            if time.time() - float(rec["first_moist_unavail"]) >= unavail_sec:
+                avail_ok = False
+        else:
+            rec.pop("first_moist_unavail", None)
         age_m = None if age is None else int(age // 60)
         states = []
         for label, e in (("moisture", M), ("temp", T), ("batt", B)):
             states.append(f"{label}={((e or {}).get('state') if e else 'no response')}")
+        limit_m = stale // 60 if not moist_unavail else max(1, unavail_sec // 60)
         out.append((
-            f"soil{pid}-avail", avail_ok, "warn",
-            f"{plant} probe unavailable >2h",
-            f"{where}: {' '.join(states)} newest_report_age={age_m} min (limit {stale // 60} min).",
+            f"soil{pid}-avail", avail_ok, "banner",
+            f"{plant} probe unavailable",
+            f"{where}: {' '.join(states)} newest_report_age={age_m} min (limit {limit_m} min).",
         ))
         if bv is not None:
             if rec.get("batt_low"):
@@ -680,15 +705,19 @@ def probe_soil(c: dict, st: dict) -> list[tuple[str, bool, str, str, str]]:
             else:
                 rec["arm_hits"] = 0
             continue
+        p_dry = float(p["water_now_pct"]) if p.get("water_now_pct") is not None else dry
+        p_recover = float(p["recover_pct"]) if p.get("recover_pct") is not None else recover
+        if p_recover < p_dry + 3:
+            p_recover = p_dry + 6
         if rec.get("dry"):
-            is_ok = mv >= recover
+            is_ok = mv >= p_recover
         else:
-            is_ok = mv >= dry
+            is_ok = mv >= p_dry
         rec["dry"] = not is_ok
         out.append((
-            f"soil{pid}-dry", is_ok, "warn",
+            f"soil{pid}-dry", is_ok, "urgent",
             f"{plant} soil dry ({mv:.1f}%)",
-            f"{where}: soil moisture {mv:.1f}% (warn below {dry:.0f}%, clear at {recover:.0f}%). "
+            f"{where}: soil moisture {mv:.1f}% (water at {p_dry:.0f}%, clear at {p_recover:.0f}%). "
             f"Soil temp {tv if tv is not None else 'n/a'}F. Read-only; no watering actuation.",
         ))
     return out

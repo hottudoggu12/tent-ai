@@ -522,6 +522,28 @@ def decide(r, tr, c):
     return action, why, notes
 
 
+def flip_quiet_undo_ok(a, r, st, c, fl):
+    """2026-12-09 tune: the floor-return watch writes 0 -> 1 even inside the light-flip quiet window (70 cap safety),
+    but the matching floor release (1 -> 0) was blocked by flip quiet, so the fan sat at 1 for up to 40 min and RH
+    crashed (12-09 04:45-05:25: 70 -> 48.6). Allow ONLY that release, ONLY when the latest fan change was a floor
+    return made inside this same quiet window and the fan is still at that level. Every other check_limit rule still
+    applies. Switch: floor_release.flip_quiet_undo (false = old behavior)."""
+    frel = CX._frel_cfg(c)
+    if not (a == "down" and r.get("floor_release") and frel.get("enabled") and frel.get("flip_quiet_undo")):
+        return False
+    hist = st.get("hist") or []
+    if not hist or r.get("setting") is None:
+        return False
+    h = hist[-1]
+    try:
+        if h.get("dir") != "up" or not CX.is_dance({"from": h["from"], "to": h["to"]}, c.get("exhaust_floor", 0)):
+            return False
+        ts = datetime.fromisoformat(h["ts"])
+    except Exception:
+        return False
+    return abs(ts - fl) < timedelta(minutes=c["flip_quiet_min"]) and float(r["setting"]) == float(h["to"])
+
+
 def check_limit(a, r, st, c):
     """Hard limits. Returns (new_level or None, note). Mirrors the 4x4 limits."""
     now = r["now"]
@@ -530,27 +552,59 @@ def check_limit(a, r, st, c):
     if st.get("paused_until") and now < datetime.fromisoformat(st["paused_until"]): return None, "2x2 AI paused"
     for fl in (r["prev_flip"], r["next_flip"]):
         if abs(now - fl) < timedelta(minutes=c["flip_quiet_min"]):
+            if flip_quiet_undo_ok(a, r, st, c, fl):
+                continue
             return None, f"blocked: within {c['flip_quiet_min']}m of light flip at {fl:%H:%M}"
     hist = [h for h in st.get("hist", []) if now - datetime.fromisoformat(h["ts"]) < timedelta(hours=1)]
     last = st.get("last_change")
+    nv = r["setting"] + (c["step"] if a == "up" else -c["step"])
+    fl = c.get("exhaust_floor", 0)
+    frel = CX._frel_cfg(c)
+    dance_on = bool(frel.get("enabled"))
+    dance_hist, other_hist = CX.split_hist(hist, fl) if dance_on else ([], hist)
+    release = a == "down" and bool(r.get("floor_release"))
+    # Only the floor dance itself (a floor release down, or a floor return up) uses the dance cap.
+    this_dance = dance_on and (release or (a == "up" and bool(r.get("floor_return")))) \
+        and CX.is_dance({"from": r["setting"], "to": nv}, fl)
     # RH over the hard cap: a venting step up skips the cooldown and reversal timers (rate limits, not
     # safety caps). Bounds, pause, controller mode, flip quiet and the hourly cap still apply.
+    # 2026-12-07 floor release (1 -> 0 when RH < 64) also skips them; the floor return brings the fan back.
     rh_vent = a == "up" and (rh_must_vent(r, c) or bool(r.get("floor_return")))
-    if last and not rh_vent and now - datetime.fromisoformat(last) < timedelta(minutes=c["cooldown_min"]):
+    skip_timers = rh_vent or release
+    if last and not skip_timers and now - datetime.fromisoformat(last) < timedelta(minutes=c["cooldown_min"]):
         return None, f"blocked: min interval {c['cooldown_min']}m since last change"
-    if len(hist) >= c["max_changes_per_hour"]: return None, f"blocked: hourly cap {c['max_changes_per_hour']}"
-    if hist and not rh_vent and hist[-1]["dir"] != a and now - datetime.fromisoformat(hist[-1]["ts"]) < timedelta(minutes=c["reversal_min"]):
+    if this_dance:
+        dcap = int(frel.get("dance_hourly_cap", 12))
+        if len(dance_hist) >= dcap:
+            return None, f"blocked: floor dance hourly cap {dcap}"
+        gap = float(frel.get("min_gap_min", 3.0))
+        if release and last and now - datetime.fromisoformat(last) < timedelta(minutes=gap):
+            return None, f"floor release waits: {gap:g}m after last fan change"
+    elif len(other_hist) >= c["max_changes_per_hour"]:
+        return None, f"blocked: hourly cap {c['max_changes_per_hour']}"
+    rev_hist = other_hist if this_dance else hist
+    if rev_hist and not skip_timers and rev_hist[-1]["dir"] != a and now - datetime.fromisoformat(rev_hist[-1]["ts"]) < timedelta(minutes=c["reversal_min"]):
         return None, f"blocked: reversal within {c['reversal_min']}m (anti oscillation)"
-    nv = r["setting"] + (c["step"] if a == "up" else -c["step"])
     if not (c["level_min"] <= nv <= c["level_max"]):
         return None, f"{a} blocked: {nv:g} outside [{c['level_min']},{c['level_max']}] (at bound)"
     # Exhaust floor: stepping below exhaust_floor (default 1) drove RH over the 70% cap within 30 min in
     # 9 of 11 cases on 2026-11-29 with no measurable temp gain. Only allow it when the air is already dry.
-    fl = c.get("exhaust_floor", 0); rel = c.get("exhaust_floor_rh_release", 55)
+    rel = c.get("exhaust_floor_rh_release", 55)
+    if release and dance_on:
+        rel = max(float(rel), float(frel.get("rh", 64.0)))
+        # 2026-12-09 18:00 tune: the in-cycle release watch passes release_rh (watch_rh 66); this guard still used 64,
+        # so every watch release at median 64-66 was blocked ("exhaust floor 1 (RH 65.x not below 64.0)").
+        if r.get("release_rh") is not None:
+            rel = max(float(rel), float(r["release_rh"]))
     if a == "down" and nv < fl and (r.get("rh") is None or r["rh"] >= rel):
         return None, f"down blocked: exhaust floor {fl:g} (RH {r.get('rh')} not below {rel})"
-    if a == "down" and nv < fl and not CX.floor_entry_budget_ok(hist, c):
-        return None, f"down blocked: no hourly room left for the floor return ({len(hist)} changes in the last hour)"
+    if a == "down" and nv < fl:
+        if this_dance:
+            dcap = int(frel.get("dance_hourly_cap", 12))
+            if len(dance_hist) > dcap - 2:
+                return None, f"down blocked: no floor dance hourly room left for the floor return ({len(dance_hist)} dance changes in the last hour)"
+        elif not CX.floor_entry_budget_ok(hist, c):
+            return None, f"down blocked: no hourly room left for the floor return ({len(hist)} changes in the last hour)"
     return nv, ""
 
 
@@ -1340,6 +1394,11 @@ def main():
     if fr_ok:
         a, why = "up", fr_why
         r["floor_return"] = True
+    else:
+        rel_ok, rel_why = CX.floor_release(r, c)
+        if rel_ok and "temp high" not in why:
+            a, why = "down", rel_why
+            r["floor_release"] = True
     live(f"RULE  fan={a}  {why}")
     try:
         import response_model as RM
@@ -1557,12 +1616,14 @@ def main():
         live(f"WATCH  failed ({type(e).__name__})")
 
 
-def floor_watch(st, r, c, start, can_apply):
+def floor_watch(st, r, c, start, can_apply, budget_min=None):
     """ctrlfix 2026-12-06: while the fan sits below exhaust_floor (0), keep this cycle alive for up to
     floor_return.watch_min minutes (never past watch_cycle_budget_min after the cycle start) and step back to the
     floor the moment the 3-reading RH median reaches watch_rh. At fan 0 RH climbs ~1 point/min, so the 5-min timer
     alone overshoots the 70 cap. Only the timing of the one return write changes; no extra writes."""
     W, thr, poll, budget = CX.watch_cfg(c)
+    if budget_min is not None:   # 2026-12-11 tune: return watch chained after a release watch uses chain_budget_min
+        budget = float(budget_min)
     fr = CX._fr_cfg(c)
     floor = float(c.get("exhaust_floor", 0) or 0)
     if not fr.get("enabled") or W <= 0 or DRYRUN or not can_apply:
@@ -1572,6 +1633,8 @@ def floor_watch(st, r, c, start, can_apply):
         mode = (L.ha_get("/api/states/" + E["mode"]) or {}).get("state")
     except Exception:
         return False
+    if cur is not None and mode == "on" and floor > 0 and cur == floor and CX._frel_cfg(c).get("watch"):
+        return release_watch(st, r, c, start, cur, mode, floor, W, poll, budget)
     if cur is None or cur >= floor or mode != "on":
         return False
     if st.get("paused_until") and datetime.now(L.TZ) < datetime.fromisoformat(st["paused_until"]):
@@ -1593,7 +1656,14 @@ def floor_watch(st, r, c, start, can_apply):
             continue
         now2 = datetime.now(L.TZ)
         hist = [h for h in st.get("hist", []) if now2 - datetime.fromisoformat(h["ts"]) < timedelta(hours=1)]
-        if len(hist) >= c["max_changes_per_hour"]:
+        frel_w = CX._frel_cfg(c)
+        if frel_w.get("enabled") and CX.is_dance({"from": cur, "to": floor}, floor):
+            dance_hist, _o = CX.split_hist(hist, floor)
+            dcap = int(frel_w.get("dance_hourly_cap", 12))
+            if len(dance_hist) >= dcap:
+                live(f"WATCH  {why} but floor dance hourly cap {dcap} reached; next cycle decides")
+                return False
+        elif len(hist) >= c["max_changes_per_hour"]:
             live(f"WATCH  {why} but hourly cap {c['max_changes_per_hour']} reached; next cycle decides")
             return False
         ok_w = False
@@ -1609,12 +1679,133 @@ def floor_watch(st, r, c, start, can_apply):
             log_decision(ts_local=now2.isoformat(timespec="seconds"), mode=MODE, period=r["period"], temp_f=r.get("t"), rh=vals[-1],
                          vpd=None, fan_actual=cur, fan_setting=cur, ctl_mode=mode, action="up", reason=why,
                          limit_notes="floor watch", applied="yes", approved_by="auto", reading=r)
+            chain_release_watch(st, r, c, start, now2, mode, floor, poll)
             return True
         st["fail_count"] = st.get("fail_count", 0) + 1
         live(f"VERIFY  MISMATCH watch fan write to {int(floor)} not confirmed (failure {st['fail_count']})")
         save_state(st)
         return False
     live("WATCH  ended without a return (RH stayed under the watch threshold)")
+    return False
+
+
+def chain_window(fr, start, ret_at, poll):
+    """2026-12-08 15:16 tune: (wake, end) for the release watch chained after a floor return, or None.
+    Wake 2 polls before min_gap_min after the return (fresh readings fill the median), end at
+    start + chain_budget_min (kept under the 5-min timer and the 300 s service timeout)."""
+    if not (fr.get("enabled") and fr.get("watch") and fr.get("chain_after_return")):
+        return None
+    gap = float(fr.get("min_gap_min", 3.0))
+    end = start + timedelta(minutes=float(fr.get("chain_budget_min", 4.3)))
+    wake = max(start, ret_at + timedelta(minutes=gap) - timedelta(seconds=2 * poll))
+    if ret_at + timedelta(minutes=gap) + timedelta(seconds=poll) > end:
+        return None
+    return wake, end
+
+
+def chain_release_watch(st, r, c, start, ret_at, mode, floor, poll):
+    """2026-12-08 15:16 tune: returns happen ~0.5 min into a cycle, so the fan sat at 1 for the full 5 min until the
+    next cycle's release and RH crashed 69 -> 55-58. Keep watching in the same cycle and release (1 -> 0) once
+    min_gap_min has passed and the fresh 3-reading median is under watch_rh. All check_limit rules still apply."""
+    if DRYRUN or not r.get("lights_on", True):
+        return False
+    win = chain_window(CX._frel_cfg(c), start, ret_at, poll)
+    if not win:
+        return False
+    wake, end = win
+    live(f"WATCH  chained release watch after the return (wake {wake:%H:%M:%S}, end {end:%H:%M:%S})")
+    time.sleep(max(0.0, (wake - datetime.now(L.TZ)).total_seconds()))
+    W = (end - datetime.now(L.TZ)).total_seconds() / 60.0
+    if W <= 0:
+        return False
+    budget = (end - start).total_seconds() / 60.0
+    return release_watch(st, dict(r, rh_now=None), c, start, float(floor), mode, floor, W, poll, budget)
+
+
+def return_after_release_watch(st, r, c, start, poll):
+    """2026-12-11 tune: a release made by the in-cycle watch ended the cycle with nothing watching fan 0, so RH ran
+    64 -> 72-75 (over the 70 cap) before the next 5-min cycle returned the fan (night 18-19 Dec 10-11, 19% of night
+    over 70). Keep watching for the floor return until start + chain_budget_min. Same return rule/caps, one write max."""
+    end_min = float(CX._frel_cfg(c).get("chain_budget_min", 4.3))
+    if (start + timedelta(minutes=end_min) - datetime.now(L.TZ)).total_seconds() < 2 * poll:
+        return False
+    live("WATCH  chained return watch after the release")
+    return floor_watch(st, dict(r, rh_now=None), c, start, True, budget_min=end_min)
+
+
+def release_watch(st, r, c, start, cur, mode, floor, W, poll, budget):
+    """2026-12-08 tune: fan at the floor (1), lights on: keep the cycle alive like the floor-return watch and drop
+    1 -> 0 the moment the 3-reading RH median is under floor_release.watch_rh. All check_limit rules apply (flip quiet,
+    dance cap with room for the return, min_gap_min after the last change, pause, controller mode). One write max."""
+    from statistics import median as _med
+    lit = r.get("lights_on", True)
+    if not lit and not CX._frel_cfg(c).get("night"):
+        return False
+    if st.get("paused_until") and datetime.now(L.TZ) < datetime.fromisoformat(st["paused_until"]):
+        return False
+    hi_t = float(tuple(climate(c)["temp_day" if lit else "temp_night"])[1])
+    if r.get("t") is not None and float(r["t"]) >= hi_t:
+        return False
+    off = float(((c.get("sensor_offsets") or {}).get("tent_rh")) or 0)
+    end = min(datetime.now(L.TZ) + timedelta(minutes=W), start + timedelta(minutes=budget))
+    vals = [r.get("rh_now")]
+    thr = float(CX._frel_cfg(c).get("watch_rh", CX._frel_cfg(c)["rh"]))
+    live(f"WATCH  fan {cur:g} at floor: watching RH until {end:%H:%M:%S} (release at 3-reading median < {thr:g})")
+    blocked_note = None
+    frel_ra = CX._frel_cfg(c)
+    while datetime.now(L.TZ) + timedelta(seconds=poll) <= end:
+        time.sleep(poll)
+        try:
+            v = L.num((L.ha_get("/api/states/" + E["rh"]) or {}).get("state"))
+        except Exception:
+            v = None
+        if v is not None:
+            vals.append(v + off)
+        ok, why = CX.watch_should_release(vals, c)
+        if not ok:
+            continue
+        now2 = datetime.now(L.TZ)
+        m = float(_med([x for x in vals if x is not None][-3:]))
+        r2 = dict(r, now=now2, setting=cur, ctl_mode=mode, rh=m, floor_release=True, release_rh=thr)
+        rel_ok, _w = CX.floor_release(r2, c)
+        nv, note = check_limit("down", r2, st, c) if rel_ok else (None, "floor release conditions not met")
+        if nv is not None and int(nv) < int(floor) and not lit and frel_ra.get("return_after_release"):
+            # 2026-12-11 tune: at night RH climbs ~2-3 pts/min at fan 0, so only release while enough of the cycle is
+            # left to watch (and make) the floor return in the same cycle; otherwise fan stays at 1 to the next cycle.
+            left = (start + timedelta(minutes=float(frel_ra.get("chain_budget_min", 4.3))) - now2).total_seconds() / 60.0
+            if left < float(frel_ra.get("night_release_min_left_min", 1.5)):
+                nv, note = None, "night release skipped: too little cycle left to watch the return"
+        if nv is None or int(nv) >= int(floor):
+            # 2026-12-09 12:18 tune: keep watching (e.g. min_gap_min not yet passed) instead of leaving the fan at 1
+            # until the next 5-min cycle; still one write max, all limits re-checked each poll.
+            if note != blocked_note:
+                live(f"WATCH  {why} but {note}; still watching")
+                blocked_note = note
+            continue
+        ok_w = False
+        try:
+            ok_w = bool(apply_level(int(nv), c)) and verify_level(int(nv))
+        except Exception as e:
+            live(f"ERROR  watch fan write failed: {type(e).__name__}: {e}")
+        if ok_w:
+            record_change(st, "down", cur, int(nv), now2, "auto")
+            st["fail_count"] = 0
+            live(f"ACTION  APPLIED fan down {cur:g} -> {int(nv)}  ({why})")
+            save_state(st)
+            log_decision(ts_local=now2.isoformat(timespec="seconds"), mode=MODE, period=r["period"], temp_f=r.get("t"), rh=vals[-1],
+                         vpd=None, fan_actual=cur, fan_setting=cur, ctl_mode=mode, action="down", reason=why,
+                         limit_notes="release watch", applied="yes", approved_by="auto", reading=r)
+            if frel_ra.get("return_after_release"):
+                try:
+                    return_after_release_watch(st, r, c, start, poll)
+                except Exception as e:
+                    live(f"WATCH  chained return watch failed ({type(e).__name__})")
+            return True
+        st["fail_count"] = st.get("fail_count", 0) + 1
+        live(f"VERIFY  MISMATCH watch fan write to {int(nv)} not confirmed (failure {st['fail_count']})")
+        save_state(st)
+        return False
+    live("WATCH  ended without a release (RH stayed at/over the release threshold)")
     return False
 
 

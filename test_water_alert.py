@@ -50,11 +50,15 @@ CFG = {
     "token_file": "/dev/null",
     "ntfy_topic": "test-topic",
     "stale_sec": 7200,
+    "unavail_sec": 1800,
     "remind_sec": 6 * 3600,
     "spike_pct": 8,
     "spike_window_min": 45,
     "arm_pct": 8,
     "arm_checks": 3,
+    "dry_confirm_checks": 1,
+    "dry_prio": 5,
+    "offline_prio": 2,
     "stage_water_now_delta": {"veg": 0, "flower_1_4": 0, "flower_5_7": -2},
     "probes": PROBES,
 }
@@ -104,6 +108,7 @@ class WaterAlertTests(unittest.TestCase):
         self.assertTrue(rec["armed"])
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["kind"], "water")
+        self.assertEqual(out[0]["prio"], 5)
         self.assertIn("28.3%", out[0]["body"])
         self.assertIn("Water Plant A (4x4)", out[0]["title"])
         self.assertIn("no watering recorded yet", out[0]["body"].lower())
@@ -175,6 +180,7 @@ class WaterAlertTests(unittest.TestCase):
         out = wa.evaluate_probe(CFG, PROBES[0], rec, reading, None, None, self.now, "flower_1_4", "Flower weeks 1-4")
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["kind"], "offline")
+        self.assertEqual(out[0]["prio"], 2)
         self.assertIn("offline", out[0]["title"].lower())
         out2 = wa.evaluate_probe(CFG, PROBES[0], rec, reading, None, None, self.now + timedelta(minutes=5), "flower_1_4", "Flower weeks 1-4")
         self.assertEqual(out2, [])
@@ -184,15 +190,88 @@ class WaterAlertTests(unittest.TestCase):
         reading = wa.reading_from_entity(None, self.now, 7200)
         out = wa.evaluate_probe(CFG, PROBES[0], rec, reading, None, None, self.now, None, None)
         self.assertEqual(out, [])
-        later = self.now + timedelta(seconds=7201)
+        still = self.now + timedelta(seconds=1799)
+        out1 = wa.evaluate_probe(CFG, PROBES[0], rec, reading, None, None, still, None, None)
+        self.assertEqual(out1, [])
+        later = self.now + timedelta(seconds=1801)
         out2 = wa.evaluate_probe(CFG, PROBES[0], rec, reading, None, None, later, None, None)
         self.assertEqual(out2[0]["kind"], "offline")
+        self.assertEqual(out2[0]["prio"], 2)
+
 
     def test_stage_delta_lowers_late_flower_threshold(self):
         w, r = wa.effective_thresholds(CFG, PROBES[0], "flower_1_4")
         self.assertEqual((w, r), (30, 36))
         w2, r2 = wa.effective_thresholds(CFG, PROBES[0], "flower_5_7")
         self.assertEqual((w2, r2), (28, 34))
+
+
+    def test_dry_confirm_requires_two_checks_when_configured(self):
+        cfg = dict(CFG)
+        cfg["dry_confirm_checks"] = 2
+        rec = {"armed": True, "arm_hits": 3}
+        reading = wa.reading_from_entity(ent(28.0, age_s=10, at=self.now - timedelta(seconds=10)), self.now, 7200)
+        out = wa.evaluate_probe(cfg, PROBES[0], rec, reading, 72, 100, self.now, "flower_1_4", "Flower weeks 1-4")
+        self.assertEqual(out, [])
+        self.assertEqual(rec["dry_hits"], 1)
+        later = self.now + timedelta(minutes=5)
+        reading2 = wa.reading_from_entity(ent(27.8, age_s=10, at=later - timedelta(seconds=10)), later, 7200)
+        out2 = wa.evaluate_probe(cfg, PROBES[0], rec, reading2, 72, 100, later, "flower_1_4", "Flower weeks 1-4")
+        self.assertEqual(out2[0]["kind"], "water")
+        self.assertEqual(out2[0]["prio"], 5)
+
+    def test_stale_moisture_with_fresh_temp_is_not_offline(self):
+        rec = {"armed": True, "arm_hits": 3, "last_moisture": 40.0, "last_seen_ts": (self.now - timedelta(hours=3)).timestamp()}
+        # moisture last update 90 min ago (under 2h stale_sec) would be usable;
+        # use 3h-old numeric moisture so it's unusable, but temp is 5 min fresh.
+        moist = wa.reading_from_entity(ent(40.0, age_s=3 * 3600, at=self.now - timedelta(hours=3)), self.now, 7200)
+        temp = wa.reading_from_entity(ent(72.0, age_s=300, at=self.now - timedelta(seconds=300)), self.now, 7200)
+        self.assertFalse(moist["available"])
+        out = wa.evaluate_probe(CFG, PROBES[0], rec, moist, 72, 100, self.now, "flower_1_4", "Flower weeks 1-4",
+                                temp_reading=temp)
+        self.assertEqual(out, [])
+        self.assertFalse(rec.get("offline_alerted"))
+
+    def test_unavailable_thirty_min_is_quiet_offline(self):
+        rec = {"armed": True, "arm_hits": 3, "last_moisture": 40.0}
+        at = self.now - timedelta(minutes=31)
+        moist = wa.reading_from_entity(ent("unavailable", age_s=31 * 60, at=at), self.now, 7200)
+        temp = wa.reading_from_entity(ent(72.0, age_s=60, at=self.now - timedelta(seconds=60)), self.now, 7200)
+        out = wa.evaluate_probe(CFG, PROBES[0], rec, moist, 72, 100, self.now, "flower_1_4", "Flower weeks 1-4",
+                                temp_reading=temp)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["kind"], "offline")
+        self.assertEqual(out[0]["prio"], 2)
+
+    def test_unavailable_under_thirty_min_is_silent(self):
+        rec = {"armed": True, "arm_hits": 3, "last_moisture": 40.0}
+        at = self.now - timedelta(minutes=10)
+        moist = wa.reading_from_entity(ent("unavailable", age_s=10 * 60, at=at), self.now, 7200)
+        out = wa.evaluate_probe(CFG, PROBES[0], rec, moist, 72, 100, self.now, "flower_1_4", "Flower weeks 1-4")
+        self.assertEqual(out, [])
+        self.assertFalse(rec.get("offline_alerted"))
+
+    def test_stuck_reading_quiet_banner(self):
+        rec = {"armed": True, "arm_hits": 3, "history": []}
+        # 40 hours of nearly-flat 55% readings, well above water_now 30
+        start = self.now - timedelta(hours=40)
+        rec["history"] = [[(start + timedelta(minutes=30 * i)).timestamp(), 55.0 + (0.1 if i % 2 else 0.0)] for i in range(80)]
+        out = self.ev(rec, 55.1, now=self.now)
+        stuck = [a for a in out if a["kind"] == "stuck"]
+        self.assertEqual(len(stuck), 1)
+        self.assertEqual(stuck[0]["prio"], 2)
+        self.assertIn("stuck", stuck[0]["title"].lower())
+        # no second banner immediately
+        out2 = self.ev(rec, 55.2, now=self.now + timedelta(minutes=5))
+        self.assertEqual([a for a in out2 if a["kind"] == "stuck"], [])
+
+    def test_stuck_clears_when_reading_moves(self):
+        rec = {"armed": True, "arm_hits": 3, "stuck_alerted": True, "history": []}
+        start = self.now - timedelta(hours=40)
+        rec["history"] = [[(start + timedelta(minutes=30 * i)).timestamp(), 55.0 - i * 0.2] for i in range(80)]
+        out = self.ev(rec, 40.0, now=self.now)
+        self.assertFalse(rec.get("stuck_alerted"))
+        self.assertEqual([a for a in out if a["kind"] == "stuck"], [])
 
     def test_hours_phrase(self):
         self.assertEqual(wa.hours_phrase(90), "2 min")

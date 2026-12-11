@@ -113,6 +113,50 @@ def floor_return(r, tr, st, c, now):
     return False, ""
 
 
+def _frel_cfg(c):
+    d = {"enabled": False, "rh": 64.0, "dance_hourly_cap": 12, "min_gap_min": 3.0}
+    d.update(c.get("floor_release") or {})
+    return d
+
+
+def is_dance(h, floor):
+    """True if a recorded fan change is a 0<->floor step (the floor dance)."""
+    try:
+        frm, to = float(h.get("from")), float(h.get("to"))
+    except (TypeError, ValueError):
+        return False
+    lv = {0.0, float(floor)}
+    return frm != to and frm in lv and to in lv
+
+
+def split_hist(hist, floor):
+    dance = [h for h in hist if is_dance(h, floor)]
+    other = [h for h in hist if not is_dance(h, floor)]
+    return dance, other
+
+
+def floor_release(r, c):
+    """(True, why) when the fan sits at the exhaust floor and smoothed RH is below floor_release.rh, so the fan
+    may drop below the floor again (1 -> 0) soon after a floor return. Lights-on only unless floor_release.night
+    is true (2026-12-08 23:15 tune: at night fan 1 parked RH at 54-57 vs band 62-70 for hours)."""
+    fr = _frel_cfg(c)
+    if not fr.get("enabled"):
+        return False, ""
+    if not r.get("lights_on", True) and not fr.get("night"):
+        return False, ""
+    floor = float(c.get("exhaust_floor", 0) or 0)
+    cur = r.get("setting")
+    if cur is None or float(cur) != floor or floor <= 0 or r.get("ctl_mode") != "on":
+        return False, ""
+    rh = r.get("rh")
+    # 2026-12-09 12:18 tune: the in-cycle release watch passes its own threshold (release_rh = watch_rh 66);
+    # without it this check still used rh 64, so every watch release at median 64-66 aborted ("next cycle decides").
+    thr = float(r.get("release_rh") or fr["rh"])
+    if rh is None or rh >= thr:
+        return False, ""
+    return True, f"floor release: RH {rh:.1f} < {thr:g} with fan at floor {floor:g}, drop below floor"
+
+
 def floor_entry_budget_ok(hist_last_hour, c):
     """A step below the exhaust floor is only allowed if the hourly cap still leaves room for the return step."""
     fr = _fr_cfg(c)
@@ -271,4 +315,22 @@ def watch_should_return(recent_corrected, c):
     m = float(median(vals))
     if m >= thr:
         return True, f"floor return (watch): RH median {m:.1f} of last {len(vals)} readings >= {thr:g}"
+    return False, ""
+
+
+def watch_should_release(recent_corrected, c):
+    """2026-12-08 tune: in-cycle mirror of the floor-return watch. With the fan at the floor (1) and lights on, release
+    (1 -> 0) as soon as the median of the last 3 corrected RH readings drops under floor_release.watch_rh (default rh 64).
+    At fan 1 RH falls ~1-2 points/min, so the 5-min cycle alone let it crash to ~57 before the release. Off unless
+    floor_release.watch is true."""
+    fr = _frel_cfg(c)
+    if not fr.get("enabled") or not fr.get("watch"):
+        return False, ""
+    thr = float(fr.get("watch_rh", fr["rh"]))
+    vals = [v for v in recent_corrected if v is not None][-3:]
+    if len(vals) < 2:
+        return False, ""
+    m = float(median(vals))
+    if m < thr:
+        return True, f"floor release (watch): RH median {m:.1f} of last {len(vals)} readings < {thr:g}"
     return False, ""

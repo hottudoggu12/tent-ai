@@ -138,5 +138,20 @@
     "max_level": 2,
     "release_below": 4
   },
-  "_ctrlfix_20261206": "rh_smooth_min (5-min median RH for all 2x2 rules; single reading >= rh_vent_raw 72 still vents and the humidifier failsafe uses the worse of the two), floor_return (+ in-cycle watch), exhaust_floor_rh_release 55->58, night_rh_guard, humidifier.pulse_adaptive, humidifier.no_pulse_before_dark_min, settle counter now counts real RH sensor updates. Hard cap 70 / urgent 72 / mist stop 69 / pulse ceiling 66 unchanged. Undo: set rh_smooth_min 0 and enabled false on the three blocks, or restore bak/tent2x2_config.json.bak-20261206_ctrlfix."
+  "_ctrlfix_20261206": "rh_smooth_min (5-min median RH for all 2x2 rules; single reading >= rh_vent_raw 72 still vents and the humidifier failsafe uses the worse of the two), floor_return (+ in-cycle watch), exhaust_floor_rh_release 55->58, night_rh_guard, humidifier.pulse_adaptive, humidifier.no_pulse_before_dark_min, settle counter now counts real RH sensor updates. Hard cap 70 / urgent 72 / mist stop 69 / pulse ceiling 66 unchanged. Undo: set rh_smooth_min 0 and enabled false on the three blocks, or restore bak/tent2x2_config.json.bak-20261206_ctrlfix.",
+  "floor_release": {
+    "_comment": "2026-12-07 Owner approved retune of the 2x2 floor dance: with the fan at the exhaust floor (1), if smoothed RH < rh (64) and lights on, drop below the floor (1 -> 0) skipping the 20m cooldown and 30m reversal. Floor-return thresholds unchanged (68 / watch 68), so the 70 cap protection is the same. 0<->1 dance steps use their own hourly cap (dance_hourly_cap 12, reserving one for the return) instead of the normal fan hourly cap 3. min_gap_min 3 avoids dropping right after a return. Undo: enabled false. 2026-12-08 09:25 tune: watch true adds an in-cycle release watch (same poll/budget as the floor-return watch): fan at 1, lights on, 3-reading RH median < watch_rh 64 -> 1->0 right away instead of at the next 5-min cycle (RH was crashing 68->57 between cycles). Undo: watch false. 2026-12-08 15:16 tune: chain_after_return true keeps the watch alive after a floor return and releases in the same cycle once min_gap_min (3 -> 2) has passed and the fresh 3-reading median is < watch_rh (fan 1 sat the full 5 min, RH 69 -> 55-58). chain_budget_min 4.3 from cycle start. Undo: chain_after_return false, min_gap_min 3. 2026-12-08 23:15 tune: night true allows the same release/watch with lights off (night temp top used for the watch temp guard); fan 1 held night RH 54-57 for hours. Undo: night false. 2026-12-09 tune: flip_quiet_undo true lets a floor release (1 -> 0) undo a floor return that the watch made inside the 20m light-flip quiet window (the return bypasses flip quiet, the release did not, so fan 1 sat 04:45-05:25 and RH crashed 70 -> 48.6). Undo: flip_quiet_undo false. 2026-12-11 tune: return_after_release true chains a floor-return watch (to start + chain_budget_min) after every release-watch release, and at night a release is only made with >= night_release_min_left_min (1.5) minutes of that window left (RH ran 64 -> 72-75 at fan 0 before the next cycle). Undo: return_after_release false.",
+    "enabled": true,
+    "rh": 64.0,
+    "dance_hourly_cap": 12,
+    "min_gap_min": 2.0,
+    "watch": true,
+    "watch_rh": 66.0,
+    "chain_after_return": true,
+    "chain_budget_min": 4.3,
+    "night": true,
+    "flip_quiet_undo": true,
+    "return_after_release": true,
+    "night_release_min_left_min": 1.5
+  }
 }

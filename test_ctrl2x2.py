@@ -277,6 +277,59 @@ class TestCtrl2x2(unittest.TestCase):
         self.assertFalse(CX.watch_should_return([69, 66, 67], c)[0])
         self.assertFalse(CX.watch_should_return([67], c)[0])
 
+    def test_watch_should_release(self):
+        c = {"exhaust_floor": 1, "floor_release": {"enabled": True, "rh": 64.0, "watch": True, "watch_rh": 64.0}}
+        self.assertTrue(CX.watch_should_release([66, 63.5, 63], c)[0])
+        self.assertFalse(CX.watch_should_release([66, 65, 63], c)[0])
+        self.assertFalse(CX.watch_should_release([62], c)[0])
+        self.assertFalse(CX.watch_should_release([63, 62, 61], dict(c, floor_release={"enabled": True, "rh": 64.0}))[0])
+        self.assertFalse(CX.watch_should_release([63, 62, 61], dict(c, floor_release={"enabled": False, "rh": 64.0, "watch": True}))[0])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFloorRelease(unittest.TestCase):
+    """2026-12-07 floor release: fan at floor (1) drops to 0 when smoothed RH < 64 (lights on)."""
+
+    def setUp(self):
+        self.c = {
+            "exhaust_floor": 1,
+            "floor_return": {"enabled": True, "rh": 68, "watch_rh": 68},
+            "floor_release": {"enabled": True, "rh": 64.0, "dance_hourly_cap": 12, "min_gap_min": 3.0},
+        }
+
+    def test_release_conditions(self):
+        r = {"setting": 1, "ctl_mode": "on", "rh": 60.0, "lights_on": True}
+        self.assertTrue(CX.floor_release(r, self.c)[0])
+        self.assertFalse(CX.floor_release(dict(r, rh=64.0), self.c)[0])
+        self.assertFalse(CX.floor_release(dict(r, rh=66.0), self.c)[0])
+        self.assertFalse(CX.floor_release(dict(r, setting=0), self.c)[0])
+        self.assertFalse(CX.floor_release(dict(r, setting=2), self.c)[0])
+        self.assertFalse(CX.floor_release(dict(r, lights_on=False), self.c)[0])
+        cn = dict(self.c, floor_release=dict(self.c["floor_release"], night=True))
+        self.assertTrue(CX.floor_release(dict(r, lights_on=False), cn)[0])
+        self.assertFalse(CX.floor_release(dict(r, lights_on=False, rh=64.0), cn)[0])
+        c2 = dict(self.c, floor_release={"enabled": False, "rh": 64.0})
+        self.assertFalse(CX.floor_release(r, c2)[0])
+
+    def test_release_rh_override(self):
+        # 2026-12-09 12:18 tune: the release watch passes release_rh (watch_rh 66)
+        r = {"setting": 1, "ctl_mode": "on", "rh": 65.0, "lights_on": True}
+        self.assertFalse(CX.floor_release(r, self.c)[0])
+        self.assertTrue(CX.floor_release(dict(r, release_rh=66.0), self.c)[0])
+        self.assertFalse(CX.floor_release(dict(r, rh=66.0, release_rh=66.0), self.c)[0])
+        self.assertFalse(CX.floor_release(dict(r, setting=0, release_rh=66.0), self.c)[0])
+
+    def test_is_dance(self):
+        self.assertTrue(CX.is_dance({"from": 1, "to": 0}, 1))
+        self.assertTrue(CX.is_dance({"from": 0.0, "to": 1}, 1))
+        self.assertFalse(CX.is_dance({"from": 2, "to": 1}, 1))
+        self.assertFalse(CX.is_dance({"from": 1, "to": 1}, 1))
+        d, o = CX.split_hist([{"from": 1, "to": 0}, {"from": 2, "to": 1}, {"from": 0, "to": 1}], 1)
+        self.assertEqual((len(d), len(o)), (2, 1))
+
+    def test_return_thresholds_unchanged(self):
+        fr = self.c["floor_return"]
+        self.assertEqual((fr["rh"], fr["watch_rh"]), (68, 68))

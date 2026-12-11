@@ -4,6 +4,7 @@ import sys
 from datetime import datetime, timedelta
 import loop as L
 import stages
+stages.OVERRIDES_ENABLED = False   # these checks pin the stage profiles; the live mite treatment_override must not leak in
 
 def fake(t, rh, vpd, period="night", p2=6, p5=3, heater=None):
     tgt = L.TARGETS[period]["temp"]
@@ -68,6 +69,25 @@ check("13 min after a step is still settling", nv is None and "min interval" in 
 st = {"last_change_p2": (now - timedelta(minutes=21)).isoformat(), "hist": []}
 nv, note = L.check_limit(2, "down", r, st)
 check("21 min after a step is allowed", nv == 5, (nv, note))
+
+# --- 2026-12-10 heat escape: p2 up skips cooldown + reversal when temp >= band high + HEAT_ESCAPE_F ---
+_hi = L.TARGETS["day"]["temp"][1]
+_down = lambda m: {"last_change_p2": (now - timedelta(minutes=m)).isoformat(),
+                   "hist": [{"ts": (now - timedelta(minutes=m)).isoformat(), "port": 2, "dir": "down"}]}
+he = fake(_hi + L.HEAT_ESCAPE_F + 0.5, 57.0, 1.3, "day", p2=0); he["now"] = now
+nv, note = L.check_limit(2, "up", he, _down(10))
+check("heat escape: up allowed 10 min after a down", nv == 1, (nv, note))
+he2 = fake(_hi + L.HEAT_ESCAPE_F - 0.5, 57.0, 1.3, "day", p2=0); he2["now"] = now
+nv, note = L.check_limit(2, "up", he2, _down(10))
+check("no heat escape just over band: cooldown still applies", nv is None and "min interval" in note, (nv, note))
+nv, note = L.check_limit(2, "up", he2, _down(25))
+check("no heat escape just over band: reversal still applies", nv is None and "reversal" in note, (nv, note))
+cap = {"last_change_p2": (now - timedelta(minutes=5)).isoformat(),
+       "hist": [{"ts": (now - timedelta(minutes=m)).isoformat(), "port": 2, "dir": "up"} for m in (5, 15, 25)]}
+nv, note = L.check_limit(2, "up", he, cap)
+check("heat escape still honors hourly cap", nv is None and "hourly" in note, (nv, note))
+nv, note = L.check_limit(5, "up", he, {"last_change_p5": (now - timedelta(minutes=10)).isoformat(), "hist": []})
+check("heat escape is p2 only", nv is None and "min interval" in note, (nv, note))
 
 # --- Phase 1: night over-venting (heater is read-only) ---
 ov = fake(68.0, 52.0, 1.2, "night", p2=7, heater={"on": True, "power": 7})
@@ -180,6 +200,28 @@ for p,dflt in targets.items():
         moves.append((p,cur,dflt))
 check("hot watchdog would lift p2 0->8", (2,0,8) in moves, moves)
 
+# 2026-12-07: hot watchdog is now gradual (+3 per cycle, cap 4) unless temp >= 85F
+posts = []
+L.apply_change = lambda port, val: posts.append((port, val))
+L.notify = lambda *a, **k: None
+L.live = lambda *a, **k: None
+L.record_change = lambda *a, **k: None
+L.save_state = lambda *a, **k: None
+_dry = L.DRYRUN
+L.DRYRUN = False
+def wd_posts(t, p2):
+    posts.clear()
+    r = fake(t, 60.0, 1.3, "day", p2=p2, p5=6)
+    L.watchdog({}, r, r["now"], True)
+    return list(posts)
+check("hot 83F p2 0 -> 3 (gradual)", wd_posts(83.0, 0) == [(2, 3)], posts)
+check("hot 83F p2 3 -> 4 (cap)", wd_posts(83.0, 3) == [(2, 4)], posts)
+check("hot 83F p2 4 -> hold at cap", wd_posts(83.0, 4) == [], posts)
+check("hot 83F p2 6 -> no change (no increase past cap)", wd_posts(83.0, 6) == [], posts)
+check("extreme 85.5F p2 0 -> 3 gradual", wd_posts(85.5, 0) == [(2, 3)], posts)
+check("extreme 85.5F p2 6 -> 8 full", wd_posts(85.5, 6) == [(2, 8)], posts)
+L.DRYRUN = _dry
+
 # stale/pause lift
 posts=[]
 L.apply_change = lambda port, val: posts.append((port,val))
@@ -198,6 +240,48 @@ L.DRYRUN=False
 
 # forbidden still
 check("ports 1,3,4,6 still forbidden", L.FORBIDDEN_PORTS == {1,3,4,6})
+
+# --- 2026-12-08 late-flower temp-first (day, temp high, dry): exhaust goes UP ---
+L.apply_stage("flower_5_7")
+_tr0 = {"temp": 0.0, "rh": 0.0, "vpd": 0.0}
+r = fake(81.3, 46.8, 1.94, "day", p2=2)
+check("late flower hot+dry day: up allowed", L.why_up(r)[0], L.why_up(r))
+dec, _n = L.decide(r, _tr0, {"hist": []})
+check("late flower hot+dry day: decide up", dec[2][0] == "up", dec)
+r = fake(81.3, 38.0, 2.2, "day", p2=2)
+r["crh"] = 30.0
+check("late flower very dry (<40% RH, room much drier): up still blocked", not L.why_up(r)[0], L.why_up(r))
+# 2026-12-09: under 40% but room air about as humid as the tent -> temp-first still applies
+r = fake(78.9, 39.8, 2.03, "day", p2=2)
+r["crh"] = 38.2
+check("late flower <40% RH, room ~= tent: temp-first", L.temp_first(r), r["status"])
+check("late flower <40% RH, room ~= tent: up allowed", L.why_up(r)[0], L.why_up(r))
+dec, _n = L.decide(r, _tr0, {"hist": []})
+check("late flower <40% RH, room ~= tent: decide up", dec[2][0] == "up", dec)
+r["crh"] = 36.0
+check("late flower <40% RH, room 3.8 drier: not temp-first", not L.temp_first(r), r["crh"])
+r = fake(78.9, 39.8, 2.03, "day", p2=2); r["crh"] = None
+check("late flower <40% RH, no room reading: not temp-first", not L.temp_first(r))
+r = fake(78.9, 39.8, 2.03, "night", p2=2); r["crh"] = 39.0
+check("night: room rule does not enable temp-first", not L.temp_first(r))
+r = fake(77.0, 46.8, 1.7, "day", p2=4)
+dec, _n = L.decide(r, _tr0, {"hist": []})
+check("late flower temp in band, dry: steps down", dec[2][0] == "down", dec)
+L.apply_stage("flower_1_4")
+r = fake(81.3, 46.8, 1.94, "day", p2=2)
+check("flower_1_4 hot+dry day: still blocked (unchanged)", not L.why_up(r)[0], L.why_up(r))
+
+# --- 2026-12-08 night RH-low + VPD-low (VPD unreachable in RH band): exhaust steps down ---
+L.apply_stage("flower_5_7")
+r = fake(67.5, 49.9, 1.14, "night", p2=2)
+check("late flower night dry+low VPD: vpd unreachable", L.vpd_low_unreachable(r), (r["status"],))
+dec, _n = L.decide(r, _tr0, {"hist": []})
+check("late flower night dry+low VPD: decide down", dec[2][0] == "down", dec)
+r = fake(67.5, 54.0, 0.5, "night", p2=2)
+check("RH in band: vpd rule untouched", not L.vpd_low_unreachable(r), r["status"])
+r = fake(68.0, 51.0, 1.25, "night", p2=2)
+check("VPD reachable in band: still votes (no override)", not L.vpd_low_unreachable(r), r["status"])
+L.apply_stage("flower_1_4")
 
 print("ALL PASS" if fails == 0 else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

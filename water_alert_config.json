@@ -1,6 +1,9 @@
 {
-  "_comment": "Per-pot soil watering alerts. Edit water_now_pct and recover_pct anytime; the 5-minute timer picks up the file on the next check. This script only reads Home Assistant and sends ntfy. It never writes tent ports, loops, or HA. Thresholds are provisional: the Third Reality probes were paired 2026-12-01 ~14:38 ET, so there is only ~5 hours of history and no watering spike yet. After the first real watering, tweak these if the clear (recover) level does not match the post-water peak.",
-  "ha_urls": ["http://ha.example.lan", "http://ha-ts.example.lan"],
+  "_comment": "Per-pot soil watering alerts. The 5-minute timer reloads this file each check. Read-only to Home Assistant and tent ports. Thresholds set 2026-12-07 from 72h of observed dryback: Plant A 71% on Dec 4 to 38% Dec 7 (flower), Plant C 82% to 62% (veg). Plant B has been stuck near 55% since pairing and will not dry-alert; a stuck-probe banner fires after ~48h of a flat reading. Dry alerts are ntfy prio 5 (phone). Unavailable 30+ min or a stuck probe is ntfy prio 2 (quiet banner). Recoveries are log only.",
+  "ha_urls": [
+    "http://ha.example.lan",
+    "http://ha-ts.example.lan"
+  ],
   "token_file": "~/.config/tent/ha_token.txt",
   "ntfy_server": "https://ntfy.sh",
   "ntfy_topic": "",
@@ -25,9 +28,9 @@
       "moisture": "sensor.soil_probe_1_soil_moisture",
       "temperature": "sensor.soil_probe_1_temperature",
       "battery": "sensor.soil_probe_1_battery",
-      "water_now_pct": 30,
-      "recover_pct": 36,
-      "note": "Settled near 28.9% after insertion on 2026-12-01, drifted to ~28.3% by evening. A 28.7% reading was already treated as time to water, so 30% will alert at/under that level. recover 36% is just above any reading seen so far and should trip after a real watering."
+      "water_now_pct": 38,
+      "recover_pct": 50,
+      "note": "4x4 flower. After the Dec 3 watering, moisture peaked at 71% on Dec 4 and dried to 38% by Dec 7 morning (~11 points/day). water_now 38% is about 46% dryback from that peak. recover 50% expects a real watering spike. Late flower stage deltas pull this down 2-4 points."
     },
     {
       "id": "plant_b",
@@ -36,9 +39,9 @@
       "moisture": "sensor.soil_probe_2_soil_moisture",
       "temperature": "sensor.soil_probe_2_temperature",
       "battery": "sensor.soil_probe_2_battery",
-      "water_now_pct": 32,
-      "recover_pct": 40,
-      "note": "Stable at 53.7-54.0% since insertion (no dryback curve yet). 32% is about 40% dryback from that settled wet level; 2x2 is permanent veg so this waters a bit sooner than a mid-flower 50-55% dryback. Refine after the first watering spike."
+      "water_now_pct": 50,
+      "recover_pct": 62,
+      "note": "2x2 veg. Reading has stayed 54.8-57.8% since Dec 4 (and ~54% since insertion Dec 1) while the other two probes dried back. 50/62 will not dry-alert at a stuck 55%; the stuck-probe banner asks for a reseat. Refine after the probe starts tracking dryback."
     },
     {
       "id": "plant_c",
@@ -47,9 +50,17 @@
       "moisture": "sensor.soil_probe_3_soil_moisture",
       "temperature": "sensor.soil_probe_3_temperature",
       "battery": "sensor.soil_probe_3_battery",
-      "water_now_pct": 28,
-      "recover_pct": 36,
-      "note": "Stable at 45.2-46.1% since insertion (no dryback curve yet). 28% is about 40% dryback from that settled wet level. Refine after the first watering spike."
+      "water_now_pct": 50,
+      "recover_pct": 62,
+      "note": "2x2 veg. Peaked at 82% on Dec 4 and dried to 62% by Dec 7 morning (~7 points/day). water_now 50% is about 40% dryback from that peak; at the current rate it should reach that in roughly two days. recover 62% clears after a watering."
     }
-  ]
+  ],
+  "unavail_sec": 1800,
+  "dry_confirm_checks": 2,
+  "dry_prio": 5,
+  "offline_prio": 2,
+  "history_keep_min": 2880,
+  "stuck_hours": 48,
+  "stuck_range_pct": 2.5,
+  "stuck_remind_sec": 43200
 }

@@ -146,11 +146,14 @@ def enqueue(item):
 
 
 def _same_slot(a, b):
+    if a.get("cmd") == "mode_request" or b.get("cmd") == "mode_request":
+        return False   # every button press is kept (a quick start then cancel must both reach the loop)
     return a.get("cmd") == b.get("cmd") and a.get("tent") == b.get("tent") and a.get("port") == b.get("port")
 
 
-def take_due(tent, now=None):
-    """Return and remove unexpired commands for this tent. Called only by the writer loop."""
+def take_due(tent, now=None, only_modes=False):
+    """Return and remove unexpired commands for this tent. Called only by the writer loop.
+    mode_request items (dash mode buttons) are taken only with only_modes=True (take_mode_requests); other callers leave them queued."""
     now = now or now_et()
 
     def _():
@@ -162,13 +165,76 @@ def take_due(tent, now=None):
                 continue
             exp = _parse_dt(i.get("expires"))
             if exp is not None and now > exp:
-                keep.append(i) if False else None  # drop expired
+                continue   # expired: dropped
+            is_mode = i.get("cmd") == "mode_request"
+            if is_mode != bool(only_modes):
+                keep.append(i)
                 continue
             due.append(i)
         q["items"] = keep
         save_queue(q)
         return due
     return _with_lock(_)
+
+
+def take_mode_requests(now=None):
+    """Writer loop only: remove and return unexpired 4x4 mode button requests (start/cancel)."""
+    return take_due("4x4", now, only_modes=True)
+
+
+MODE_NAMES = ("spray", "release", "work")
+
+
+def request_mode(mode, action, source="dash"):
+    """Dash button -> queue a mode request for the loop (the only writer), then ask systemd to run the loop now.
+    The loop validates mutual exclusion and writes the result to state.json['manual_mode_msg']. Never writes a device itself."""
+    if action not in ("start", "cancel") or (action == "start" and mode not in MODE_NAMES):
+        return {"ok": False, "reply": "bad mode request"}
+    now = now_et()
+    item = {"cmd": "mode_request", "tent": "4x4", "mode": mode if action == "start" else (mode or ""), "action": action,
+            "id": uuid.uuid4().hex[:8], "requested": _iso(now), "expires": _iso(now + timedelta(minutes=10)), "source": source}
+    enqueue(item)
+    try:
+        with open(DIR / "modes.log", "a") as f:
+            f.write(f"{_iso(now)},press,{item['mode']},{item['id']},{action} from {source}\n")
+    except Exception:
+        pass
+    _kick_loop(item["id"])
+    return {"ok": True, "reply": f"{action} {mode or ''} requested; the loop applies it within seconds", "id": item["id"]}
+
+
+def _kick_loop(req_id, tries=9):
+    """Start tentai.service now (no-block) so the press does not wait for the 5 min timer; retry while a run is in flight."""
+    import subprocess, threading, time
+
+    def run():
+        for _ in range(tries):
+            if not any(i.get("id") == req_id for i in load_queue().get("items") or []):
+                return
+            try:
+                subprocess.run(["systemctl", "--user", "start", "--no-block", "tentai.service"], timeout=10,
+                               capture_output=True)
+            except Exception:
+                pass
+            time.sleep(10)
+    threading.Thread(target=run, name="mode-kick", daemon=True).start()
+
+
+def mode_status():
+    """Read-only view for the dash: active mode and countdown from state.json, plus pending (queued) requests."""
+    now = now_et()
+    st = _load_json(DIR / "state.json", {}) or {}
+    ms = st.get("manual_mode") or None
+    out = {"active": None, "pending": [], "last": st.get("manual_mode_last"), "msg": st.get("manual_mode_msg")}
+    if ms:
+        exp = _parse_dt(ms.get("expires"))
+        out["active"] = {"mode": ms.get("mode"), "phase": ms.get("phase"), "id": ms.get("id"), "started": ms.get("started"),
+                         "expires": ms.get("expires"), "remaining_s": max(0, int((exp - now).total_seconds())) if exp else 0,
+                         "tripped": bool(ms.get("tripped")), "end_reason": ms.get("end_reason")}
+    out["pending"] = [{"mode": i.get("mode"), "action": i.get("action"), "id": i.get("id")}
+                      for i in peek_queue() if i.get("cmd") == "mode_request"]
+    out["server_ts"] = _iso(now)
+    return out
 
 
 def peek_queue():
